@@ -1,5 +1,5 @@
 /*
- * ClevoCtl.kext r2
+ * ClevoCtl.kext r3
  *
  * Keyboard backlight control for this Clevo laptop (P95x, board family of the P950HR) through the
  * firmware's own WMI methods, the same path Clevo Control Center uses on Windows. Fan control is
@@ -53,9 +53,13 @@
  * Kernel log lines start with "ClevoCtl:" (dmesg; kexts injected by OpenCore may not reach the
  * unified log).
  *
- * r2 has been compiled and linked with MacKernelSDK on another Mac; SSDT-CLVQ has been run in
- * acpiexec with this machine's DSDT, SSDT-BATT and SSDT-CLVK (the four codes reach \_SB.CLVK,
- * other codes go to XQ50). r2 has not run on the target yet.
+ * r2 ran on the target on 2026-11-30 (with SSDT-CLVQ and the _Q50 rename): 63 _Q50 queries,
+ * Fn/ 40, Fn- 9, Fn+ 12, Fn* 2 handled, 183 firmware calls, 0 failures; the state survived a wake.
+ *
+ * New in r3: ColorCycle entries may also be "mode NAME" (an effect from the mode command), so Fn /
+ * can step through effects too. The default cycle is the 8 colours of r2 followed by breathe,
+ * cycle, wave and random. "mode static" in the cycle sends the last colours again.
+ * r3 has been compiled and linked with MacKernelSDK on another Mac; it has not run on the target.
  */
 
 #include <IOKit/IOService.h>
@@ -75,7 +79,7 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 
-#define CCT_VERSION "r2"
+#define CCT_VERSION "r3"
 #define CCT_LOG(fmt, ...) IOLog("ClevoCtl: " fmt "\n", ##__VA_ARGS__)
 
 namespace {
@@ -116,7 +120,8 @@ constexpr unsigned kMaxLevels = 8;
 constexpr unsigned kMaxCycle = 12;
 const UInt32 kDefaultLevels[] = {32, 64, 128, 192, 255};
 const char *const kDefaultCycle[] = {"ffffff", "ff0000", "00ff00", "0000ff", "ffff00",
-                                     "00ffff", "ff00ff", "ff0000 00ff00 0000ff"};
+                                     "00ffff", "ff00ff", "ff0000 00ff00 0000ff",
+                                     "mode breathe", "mode cycle", "mode wave", "mode random"};
 
 const char *typeName(KeyboardType t)
 {
@@ -221,6 +226,7 @@ private:
     UInt32 keyLevels[kMaxLevels] {};
     unsigned keyLevelCount {0};
     UInt32 cycle[kMaxCycle][3] {};
+    UInt32 cycleMode[kMaxCycle] {};      // 0: colours in cycle[]; else a 0x67 effect argument
     unsigned cycleCount {0};
     unsigned cycleIndex {0};
     bool cycleUsed {false};
@@ -450,6 +456,14 @@ void ClevoCtl::readOptions()
         }
         char *w[3] = {};
         unsigned n = splitWords(text, w, 3);
+        if (n == 2 && strcmp(w[0], "mode") == 0) {
+            for (const ModeName &e : kModes)
+                if (strcmp(w[1], e.name) == 0) {
+                    cycleMode[cycleCount++] = e.arg;
+                    break;
+                }
+            continue;
+        }
         UInt32 c[3];
         bool good = n == 1 || n == 3;
         for (unsigned z = 0; good && z < 3; z++)
@@ -457,6 +471,7 @@ void ClevoCtl::readOptions()
         if (good) {
             for (unsigned z = 0; z < 3; z++)
                 cycle[cycleCount][z] = c[z];
+            cycleMode[cycleCount] = 0;
             cycleCount++;
         }
     }
@@ -867,16 +882,32 @@ void ClevoCtl::handleKey(UInt32 code)
     } else if (code == kKeyColor && cycleCount > 0) {
         cycleIndex = cycleUsed ? (cycleIndex + 1) % cycleCount : 0;
         cycleUsed = true;
-        ok = sendColors(cycle[cycleIndex], answer, sizeof(answer));
-        if (ok) {
-            for (unsigned z = 0; z < 3; z++)
-                colors[z] = cycle[cycleIndex][z];
-            colorsSet = true;
-            modeSet = true;
-            modeArg = kRGBStatic;
+        UInt32 m = cycleMode[cycleIndex];
+        const char *name = "colours";
+        if (m == 0) {
+            ok = sendColors(cycle[cycleIndex], answer, sizeof(answer));
+            if (ok) {
+                for (unsigned z = 0; z < 3; z++)
+                    colors[z] = cycle[cycleIndex][z];
+                colorsSet = true;
+                modeSet = true;
+                modeArg = kRGBStatic;
+            }
+        } else {
+            for (const ModeName &e : kModes)
+                if (e.arg == m)
+                    name = e.name;
+            if (m == kRGBStatic && colorsSet)
+                ok = sendColors(colors, answer, sizeof(answer));
+            else
+                ok = sendSet(kCmdRGB, m, answer, sizeof(answer));
+            if (ok) {
+                modeSet = true;
+                modeArg = m;
+            }
         }
-        snprintf(answer + strlen(answer), sizeof(answer) - strlen(answer), "%scolour %u of %u", answer[0] ? ", " : "",
-                 cycleIndex + 1, cycleCount);
+        snprintf(answer + strlen(answer), sizeof(answer) - strlen(answer), "%sstep %u of %u (%s%s)",
+                 answer[0] ? ", " : "", cycleIndex + 1, cycleCount, m == 0 ? "" : "mode ", name);
         what = "colour";
     } else {
         what = "ignored, not a backlight key";

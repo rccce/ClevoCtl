@@ -1,8 +1,18 @@
-# ClevoCtl r2：在 macOS 下控制键盘灯（风扇以后再做）
+# ClevoCtl r3：在 macOS 下控制键盘灯（风扇以后再做）
 
 对应报告第 8.16 节（问题 14）。风扇等键盘灯用顺了再加。
 
-## r2 改了什么（11-30 晚）
+## r3 改了什么（11-30 晚）
+
+**r2 的实测（你 11-30 晚补上 `_Q50 to XQ50` 之后）：** `Fn / * - +` 都生效：`_Q50` 收到 63 次，`Fn /` 40 次、`Fn -` 9 次、`Fn +` 12 次、`Fn *` 2 次，固件调用 183 次、失败 0；开机日志里 CLVQ 不再报错；唤醒后键盘灯保持；其他 Fn 键正常。
+
+**你的问题：** `Fn /` 只换颜色，没有 `mode breathe` 那样的灯效。r2 就是这样设计的（照 ClevoService：7 种颜色加一组三色）。Windows 下 `Fn /` 是否也会切到灯效，我查不到可靠的说法，不知道（Control Center 里能选灯效，这一点是确定的）。
+
+**r3：** `ColorCycle` 里除了颜色，也可以写 `mode 名字`（和 `mode` 命令的名字一样）。默认改为 12 步：原来的 8 种颜色，然后 `mode breathe`、`mode cycle`、`mode wave`、`mode random`，再回到白色。按到颜色那一步时会先切回静态。顺序和内容可以在 `Info.plist` 里自己改（见"可调参数"），最多 12 项。`mode static` 写进循环时会重发上一次的颜色。其他没变。本地编译、链接通过，没在你的 Mac 上运行过。
+
+**换法：** 仓库里更新 `ClevoCtl/ClevoCtl.cpp` 和 `ClevoCtl/Info.plist`，编译后备份 EFI 里的 `ClevoCtl.kext`，用新的整个替换，重启。SSDT 和 `config.plist` 都不用动。重启后 `sysctl debug.clevoctl` 应以 `ClevoCtl r3` 开头。连按 `Fn /` 12 次，告诉我每一步的样子，尤其是 4 种灯效：是否用了当前颜色、和 `mode` 命令看到的是否一样。回退：放回备份的 kext。
+
+## r2 的改动（保留）
 
 **r1 的实测（你 11-30 晚的结果）：** 键盘是三区 RGB（0x52 = 0x00600000），三个固件方法都在；`off`、`on`、`level 64`、`level 255`、单色和三色 `color`、`mode breathe`、`mode static` 都回答 `ok:`，键盘基本照做。Fn 加小键盘的 `/ * - +` 没有反应。`dmesg` 里没有 `ClevoCtl:` 行：r1 只在开机和出错时记日志，开机那一行推断已经被挤出内核日志缓冲区，不是问题。
 
@@ -78,7 +88,7 @@
 1. 先备份整个 EFI 文件夹。仓库里更新 `ClevoCtl/ClevoCtl.cpp` 和 `ClevoCtl/Info.plist`（`clevoctl.yml` 没变），编译出新的 `ClevoCtl.kext`。
 2. 用新的 `ClevoCtl.kext` 整个替换 `EFI/OC/Kexts/ClevoCtl.kext`（`config.plist` 里 kext 那一项不用改）。
 3. 把 `SSDT-CLVQ.aml` 放进 `EFI/OC/ACPI/`（368 字节，md5 `aba938a6027badb4a47137a1996f2d71`）。`SSDT-CLVK.aml` 不用换。
-4. `config.plist` → `ACPI → Add` 最后新增一项：
+4. `config.plist` → `ACPI → Add` 最后新增一项（**必须排在 SSDT-CLVK 后面**：它往 `\_SB.CLVK` 里加方法，CLVK 还没加载时整张表会失败）：
 
 | 键 | 值 |
 |---|---|
@@ -186,7 +196,7 @@ sysctl debug.clevoctl_cmd
 
 ## r2 的测试
 
-1. 只读确认：`sysctl debug.clevoctl`。开头应是 `ClevoCtl r2`，`keys on`，末尾有 `_Q50 seen 0 times`（或几次）。看到 `SSDT-CLVQ not loaded` 就是新表没加载：检查 `Path`、`Enabled`，以及改名补丁有没有加。
+1. 只读确认：`sysctl debug.clevoctl`。开头应是 `ClevoCtl r2`，`keys on`，末尾有 `_Q50 seen 0 times`（或几次）。看到 `SSDT-CLVQ not loaded` 就是新表没加载。三个可能的原因：`ACPI → Add` 里没有这一项或没启用；`_Q50 to XQ50` 补丁没加或没启用（新表和原来的 `_Q50` 重名，报 `AE_ALREADY_EXISTS`）；这一项排在 SSDT-CLVK 前面（`\_SB.CLVK` 还不存在，报 `AE_NOT_FOUND`）。
 2. 依次按 `Fn *`（关）、`Fn *`（开）、`Fn -` 两下、`Fn +` 两下、`Fn /` 三下，每次看键盘。
 3. 再运行一次 `sysctl debug.clevoctl`，以及 `sudo dmesg | grep ClevoCtl`（这次每按一下都有一行）。
 4. 合盖睡 1 分钟再开，看键盘灯是不是还是最后的样子（r1 这一项还没测）。
@@ -220,7 +230,7 @@ sysctl debug.clevoctl_cmd
 |---|---|---|
 | `Hotkeys` | true | r2：处理 `Fn / * - +` |
 | `KeyLevels` | 32, 64, 128, 192, 255 | r2：`Fn -`、`Fn +` 的亮度档位（RGB 键盘，递增，1 到 255）；单色键盘固定 1 到 5 |
-| `ColorCycle` | 白 红 绿 蓝 黄 青 品红，左红中绿右蓝 | r2：`Fn /` 依次换的颜色，每项一个 `RRGGBB` 或三个（左 中 右），最多 12 项 |
+| `ColorCycle` | 白 红 绿 蓝 黄 青 品红，左红中绿右蓝，`mode breathe`、`mode cycle`、`mode wave`、`mode random` | `Fn /` 依次切换的项，每项一个 `RRGGBB`、三个（左 中 右），或 r3 起的 `mode 名字`（static breathe cycle dance flash random tempo wave），最多 12 项 |
 | `KeyboardType` | `auto` | `auto` 按 0x52 判断；0x52 认错时可写 `rgb` 或 `white` |
 | `RestoreOnWake` | true | 唤醒后重发最后的状态（只在开机以来发过命令时） |
 | `WakeDelayMs` | 1500 | 唤醒后等多久再重发，200 到 10000 毫秒 |

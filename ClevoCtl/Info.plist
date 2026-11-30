@@ -38,6 +38,10 @@
 				<string>00ffff</string>
 				<string>ff00ff</string>
 				<string>ff0000 00ff00 0000ff</string>
+				<string>mode breathe</string>
+				<string>mode cycle</string>
+				<string>mode wave</string>
+				<string>mode random</string>
 			</array>
 			<key>Hotkeys</key>
 			<true/>
