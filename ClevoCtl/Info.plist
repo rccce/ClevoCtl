@@ -45,6 +45,8 @@
 				<string>mode wave</string>
 				<string>mode random</string>
 			</array>
+			<key>FanMinIntervalMs</key>
+			<integer>1000</integer>
 			<key>Hotkeys</key>
 			<true/>
 			<key>IOClass</key>

@@ -1,6 +1,130 @@
-# ClevoCtl r3：在 macOS 下控制键盘灯（风扇以后再做）
+# ClevoCtl r6：在 macOS 下控制键盘灯，读风扇转速和温度（风扇控制以后再做）
 
-对应报告第 8.16 节（问题 14）。风扇等键盘灯用顺了再加。
+对应报告第 8.16 节（问题 14）。r5 的键盘灯在你机器上已全部测通（11-30 晚：`NVRAM loaded, restored at boot`，`boot restores 1`）。r6 开始做风扇，第一步只读不写。
+
+## r6 改了什么（11-30 23:30）
+
+**为什么先只读：** 你的固件里能读风扇的有两条路，读出来的数怎么换算，几个参考项目的说法不完全一样，也没人在 P95x 上核对过。先把原始值读出来、和负载对上，再决定风扇控制（0x68 设转速、0x69 恢复自动、0x79 风扇模式）以哪个数为准。这一版不发任何风扇"设置"命令，SSDT 也不放行它们。
+
+**读什么（读你的 `dsdt/DSDT.aml`，已证实）：**
+
+| 来源 | 内容 | 换算（依据） |
+|---|---|---|
+| WMI 读取命令 0x63、0x64、0x6E | `GCMD` 给 EC 写 `FDAT`（子编号）和 `FCMD = 0xC0`，读回 `FDAT/FBUF/FBF1/FBF2`，再写 `FCMD = 0`。SSDT-BATT 的 `CMDG` 里这段和 DSDT 逐行一样 | tuxedo-drivers 叫它们 FANINFO1～3；tuxedo-control-center 取第 0～7 位为占空比（0～255），第 16～23 位为温度。是否适用于你这台待核对（推断） |
+| WMI 读取命令 0x6F、0x70、0x71 | 同一个 EC 接口，子编号 2～5 | 含义不知道，只记原始值 |
+| EC 内存（DSDT 把它映射在内存 `0xFF700100`，区域名 `RAM`） | `TMP`（0x07）、`VGAT`（0xC7）、0x92～0x97（`CVRT GTVR FANT SKNT AMBT MCRT`）、`DUT1 DUT2`（0xCE、0xCF）、`RPM1 RPM2 RPM4`（0xD0～0xD5）、`RPM3`（0xE0～0xE1） | `TMP` 是热区 `_TMP` 用的温度，单位 ℃（DSDT 证实）。转速：ClevoService 读同样的地址，高字节在前，转速 = 2156220 ÷ 读数（0xD0 CPU 风扇，0xD2 GPU 风扇 1，0xE0 GPU 风扇 2）。`DUT1/DUT2` 按名字推断是占空比（推断）；其余只按 DSDT 里的名字列出 |
+
+EC 内存这条路只读内存，不给 EC 发命令。SSDT-BATT 读电池用的是同一个地址（`XRAM`），电池读数在 macOS 下早已核对正常（报告 8.7、8.8），说明这条路可用。WMI 那条路是 BIOS 自己的代码，Windows 下 Control Center 推断也是用它。
+
+**改了哪些文件：**
+- `SSDT-CLVK.aml` r2：`KGET` 多放行 6 个读取命令（0x63、0x64、0x6E、0x6F、0x70、0x71）；新方法 `KFAN` 一次读出上表 18 个字节。`KSET` 没变，0x68、0x69、0x79 仍被拦下（返回 0xFFFFFFFE）。
+- `ClevoCtl.kext` r6：新的只读 sysctl `debug.clevoctl_fans`，任何用户都能读，每读一次输出一行，原始值和上面的换算并排列出。两次真正的固件读取至少隔 `FanMinIntervalMs`（默认 1000 毫秒），间隔内再读，给的是上一次的结果（行尾标 `cached N ms`）。系统要睡眠时不读。没人读这个 sysctl 时，kext 不碰风扇。`debug.clevoctl` 多了一段 `fans: reads N`。键盘灯部分没变。
+- `Info.plist`：新增 `FanMinIntervalMs`（1000）。
+- 新脚本 `fanread.sh`：每 2 秒记一行。`idle` 模式 60 秒；`load` 模式空闲 20 秒、CPU 满载 60 秒、冷却 60 秒，看读数是否跟着负载变。
+
+**已核对：**
+- SSDT-CLVK r2 用 iasl 编译，0 错误 0 警告（1 条提示：方法里建了 `Name`，只影响效率），947 字节，md5 `285fd95f11ffa1b3f7b2c228f75ee658`，反编译回来内容一致。
+- acpiexec 里载入你的 DSDT（打上 `config.plist` 的 13 条补丁和 `_Q50 to XQ50`）、SSDT-BATT、SSDT-CLVK r2、SSDT-CLVQ，表都加载成功，没有 `AE_ALREADY_EXISTS`。先往 `0xFF700100` 那段内存写入测试值（0x07 = 0x2D，0xCE = 0x52，0xD0/0xD1 = 0x03/0x83，0xE1 = 0x44），`KFAN` 读回的正是这些值，地址和顺序对。6 个 `KGET` 都进了 `CMDG` 并有返回值（acpiexec 的 EC 是模拟的，数没有意义）。`KGET 0x73`、`KSET 0x68/0x69/0x79` 都是 0xFFFFFFFE；`KSET 0x67` 仍返回 0x67。
+- kext 本地编译、链接通过，加 `-Wextra -Wformat=2` 也没有警告。新用到的内核符号 `clock_get_uptime`、`absolutetime_to_nanoseconds`、`vsnprintf` 用 `kmutil libraries` 查过，都能解析。没在你的 Mac 上运行过。
+
+### 换法
+
+1. 先备份整个 EFI 文件夹。
+2. 仓库里更新 `ClevoCtl/ClevoCtl.cpp` 和 `ClevoCtl/Info.plist`（`clevoctl.yml` 没变），编译出新的 `ClevoCtl.kext`，整个替换 `EFI/OC/Kexts/ClevoCtl.kext`。
+3. 替换 `EFI/OC/ACPI/SSDT-CLVK.aml`。先核对 EFI 里那份的 md5（EFI 分区挂载后）：
+
+```sh
+md5 /Volumes/EFI/EFI/OC/ACPI/SSDT-CLVK.aml
+```
+
+| md5 | 怎么做 |
+|---|---|
+| `015309f6ed0797cde0c4f1775216852e`（r1，416 字节） | 和我这里的一致，用新的整份替换 |
+| 其他 | 先别换，把那份文件发我 |
+
+新的：947 字节，md5 `285fd95f11ffa1b3f7b2c228f75ee658`。
+
+4. `config.plist` 不用改：文件名没变，`ACPI → Add` 里那一项照旧，SSDT-CLVQ 仍排在它后面。
+5. 重启。
+
+**回退：** 放回备份的 `SSDT-CLVK.aml`（r1）和 `ClevoCtl.kext`（r5），重启。r6 的 kext 配 r1 的 SSDT 也能用，只是风扇读数显示 `blocked`。
+
+### 检查（只读，不用 sudo）
+
+```sh
+sysctl debug.clevoctl
+sysctl debug.clevoctl_fans
+```
+
+| 看到 | 说明 |
+|---|---|
+| `debug.clevoctl` 以 `ClevoCtl r6` 开头，`keys on`，有 `_Q50 seen …` | 新 kext 和两张 SSDT 都在。顺手按一下 `Fn *`，确认键盘灯照常 |
+| `SSDT-CLVQ not loaded`，或 `unknown oid` | 新 SSDT-CLVK 没加载上（CLVQ 依赖它）。按上面"回退"放回 r1，把 `sudo dmesg \| grep -i -B2 -A3 clvk` 的输出发我 |
+| `debug.clevoctl_fans` 里有 `KFAN: ACPI …` 或 `blocked (SSDT-CLVK r1)` | kext 是 r6，SSDT 还是 r1 |
+| `ECOK 1`，`TMP` 在 30～90 之间 | EC 内存那条路读通了 |
+| `0x63 0x…… (duty …, t1 …, t2 …)` | WMI 那条路读通了；换算对不对看下面的测试 |
+
+### 测试
+
+1. 把 `fanread.sh` 放到"下载"，终端里先后运行：
+
+```sh
+bash ~/Downloads/fanread.sh idle
+bash ~/Downloads/fanread.sh load
+```
+
+`idle` 约 1 分钟，请别动电脑。`load` 约 2.5 分钟，中间 60 秒 CPU 满载（风扇应明显变响），然后自动停。每个都以 `done: 文件名` 结束，文件在桌面：`fanread-idle-YYYYMMDD-HHMM.txt`、`fanread-load-YYYYMMDD-HHMM.txt`。脚本不改系统设置，Ctrl-C 会停掉负载。
+
+2. 把两个 txt 发我，再告诉我：满载时风扇是什么时候开始变响、冷却阶段大概什么时候变安静（脚本每行有时间）。如果方便，下次进 Windows 时在 Control Center 里记一下空闲时 CPU 风扇的转速或百分比、CPU 温度，用来对照（不急）。
+
+| 看到 | 说明 |
+|---|---|
+| 满载时 `RPM1` 和 0x63/0x64 的 `duty` 一起升高，冷却后降回 | 换算基本对，下一版按这个数做风扇控制 |
+| `RPM1` 变了，`duty` 不变（或反过来） | 两条路有一条的换算不对，我看原始值再定 |
+| 全程不变 | 这个地址不是转速，或者 EC 只在 Windows 驱动打开某个开关后才更新（推断），我再查 |
+| 键盘灯或其他功能出问题 | 先回退，再告诉我 |
+
+**下一步（r7，等这次的结果）：** 风扇控制。打算的保护：只在你发命令后才改；任何失败、kext 停止、睡眠前都先发 0x69 恢复自动；设定值有下限；转速读数异常时自动恢复自动。具体等读数核对后再定。
+
+## r5 的改动（保留）
+
+**r4 的实测：**
+- 存进 NVRAM 成功：改颜色后状态是 `NVRAM saved, writes 1`，`nvram ClevoCtlState` 读出的 36 字节和预计一致（开、静态、三区 `00ffff`、三区 RGB 键盘，校验也对）。关机再开机后这个变量还在。
+- 但两次开机时状态都是 `NVRAM no /options (no NVRAM)`，所以什么都没读到，也没有重发。原因（推断，依据是之后能正常写入）：ClevoCtl 启动得很早，那时 macOS 的 NVRAM 驱动还没在注册表里放出 `/options`。r4 只在启动那一刻读一次。
+
+**更正（你指出的）：** r4 说明里"开机到 macOS 加载前键盘还是最后设的样子，EC 记着状态"不对。那段彩色是 BIOS 每次开机自己的灯效，和 ClevoCtl、和保持都无关。所以 EC 关机后并不记得你设的状态，进入 macOS 后看到的是 EC 的默认状态；r4 里"是哪一步重置的"这个问题不存在。要保持，只能靠开机时重发，r4 的方向不变。
+
+**r5：** 启动时读不到 `/options` 就每秒再试一次，最多 120 秒；读到后再等 `BootDelayMs`（5 秒）发给键盘。在那之前你用命令或按键改过，就不再用存着的状态（以新的为准）。其他没变。本地编译、链接通过，没在你的 Mac 上运行过。
+
+**换法：** 只换 kext（更新 `ClevoCtl.cpp`，`Info.plist` 没变），备份后替换，重启。NVRAM 里已经存着青色，可以直接测。
+
+**测试：**
+1. 重启（或关机再开机）后等进入桌面，看键盘是否在开机后某个时候变成青色。
+2. `sysctl debug.clevoctl` 的 `boot:` 一段应是 `NVRAM loaded, restored at boot`、`boot restores 1`。
+3. `sudo dmesg | grep ClevoCtl` 应有 `NVRAM after N s: …` 和 `boot restore done` 两行，N 就是等了几秒。
+4. 把这两段输出发我。如果键盘变成青色后又变回默认，告诉我大概是什么时候。
+
+## r4 改了什么（11-30 晚）
+
+**r3 的实测（你的结果）：** `Fn /` 里的灯效正常。关机再开机后设置没保持：开机到 macOS 加载之前，键盘还是最后设的样子；macOS 起来后变回原样。
+
+**原因（只部分查明）：** 开机时 EC 还记着最后的状态，说明是进入 macOS 时被重置了，具体是哪一步重置的不知道。能排除两个（读你的 DSDT 和 r3 源码）：固件的 EC `_REG` 只在 OSYS 为 0x03E8 时才给 EC 下命令；ClevoCtl 开机时只读、不写。推断：Windows 下设置能保持，是 Control Center 每次开机自己重发了一遍，EC 本身不保存。
+
+**改法（和 ClevoService 一样）：** 状态存进 NVRAM，开机时重发。
+- 你每改一次（命令或按键），3 秒后把状态写进 NVRAM 变量 `ClevoCtlState`（36 字节）；连按时只写最后一次，没变化就不写。
+- 开机时读出这个变量，kext 启动 5 秒后（`BootDelayMs`）按唤醒时同样的步骤发给键盘。状态里会显示 `boot: … NVRAM loaded, restored at boot`。
+- `RestoreOnBoot` 设为 false 就关掉；新命令 `forget` 删掉这个变量。
+- 内核写 NVRAM 的权限查过 XNU 源码 `IONVRAM.cpp`（`verifyPermission`：内核线程可以写）。要写到 NVRAM 芯片里，还需要 OpenCore 的 `NVRAM → WriteFlash` 是 true（一般都是）。
+- 本地编译、链接通过，没在你的 Mac 上运行过。
+
+**换法：** 更新 `ClevoCtl.cpp` 和 `Info.plist`，编译，备份并替换 EFI 里的 `ClevoCtl.kext`，重启。SSDT 和 `config.plist` 不动。
+
+**测试：**
+1. 重启后 `sysctl debug.clevoctl` 以 `ClevoCtl r4` 开头，`NVRAM nothing saved yet`。
+2. 设一种容易认的状态，比如 `sudo sysctl debug.clevoctl_cmd="color 00ffff"`，等 5 秒，再看 `sysctl debug.clevoctl`：应是 `NVRAM saved, writes 1`。也可以用 `nvram ClevoCtlState` 看到这个变量。
+3. 关机，再开机。看键盘：进入 macOS 后会先变回原样，约 5 秒后（推断在登录界面前后）变成青色。
+4. 开机后再看 `sysctl debug.clevoctl`（应是 `restored at boot`, `boot restores 1`）和 `nvram ClevoCtlState`，都发我。
+5. 如果变回原样发生在 kext 重发之后（最后还是原样），告诉我大概是开机后什么时候变的，我把 `BootDelayMs` 调大。
 
 ## r3 改了什么（11-30 晚）
 
@@ -62,7 +186,8 @@
 - **SSDT-CLVK.aml**：新建一个只在 macOS 下出现的设备 `\_SB.CLVK`，里面有三个方法：
   - `KCAP`：返回 WMBB、CMDG、GCMD 三个方法存在与否；
   - `KSET`：只放行 0x67 和 0x27 两个"设置"命令，交给 WMBB；
-  - `KGET`：只放行 0x52、0x7A、0x3D 三个"读取"命令。
+  - `KGET`：只放行 0x52、0x7A、0x3D 三个"读取"命令（r2 起再加 6 个风扇读取命令，见 r6）；
+  - `KFAN`（r2 起）：读 EC 内存里的风扇和温度字节，只读内存。
   其他命令一律返回 0xFFFFFFFE，不碰固件。Windows 用 F7 启动，看不到这张表。不需要改名补丁。
 - **ClevoCtl.kext**：挂在这个设备上。
   - 开机时只读：KCAP、0x52、0x7A。按 0x52 判断键盘类型，键盘灯原样不动。
@@ -184,6 +309,7 @@ sysctl debug.clevoctl_cmd
 | `color 左 中 右` | 三个区各一种颜色 |
 | `mode 名字` | 灯效：static breathe cycle dance flash random tempo wave |
 | `refresh` | 重新读 0x52、0x7A 和 0x3D（只读） |
+| `forget` | r4：删掉 NVRAM 里存的状态 |
 | `raw 67 十六进制` / `raw 27 十六进制` | 直接发 0x67 或 0x27 的原始参数，排查用，不会在唤醒后重发 |
 
 然后睡一次（合盖 1 分钟再开），看键盘灯是不是还是你最后设的样子。
@@ -234,12 +360,15 @@ sysctl debug.clevoctl_cmd
 | `KeyboardType` | `auto` | `auto` 按 0x52 判断；0x52 认错时可写 `rgb` 或 `white` |
 | `RestoreOnWake` | true | 唤醒后重发最后的状态（只在开机以来发过命令时） |
 | `WakeDelayMs` | 1500 | 唤醒后等多久再重发，200 到 10000 毫秒 |
+| `RestoreOnBoot` | true | r4：把状态存进 NVRAM 变量 `ClevoCtlState`，开机时重发 |
+| `BootDelayMs` | 5000 | r4：kext 启动后等多久再重发，500 到 30000 毫秒 |
+| `FanMinIntervalMs` | 1000 | r6：两次真正读风扇之间至少隔多久，500 到 60000 毫秒；间隔内读 `debug.clevoctl_fans` 给上一次的结果 |
 
 ## 还没做的
 
-- 开机自动恢复上次的设置（ClevoService 用 NVRAM 存，下一版再加）。
+- 开机自动恢复上次的设置：r4 已做，待测。
 - Fn 快捷键：r2 已做，待测。你的 DSDT 里，这几个键经 EC 事件 `_Q50` 读 `OEM4`（0x80 换色、0x81 调暗、0x82 调亮、0x9F 开关），但只有 `\_SB.WMI.HKDR` 为 1 时才通知系统；HKDR 要由命令 0x46 打开，这条命令同时会给 EC 发一条指令（`FDAT 5`、`FBUF 1`、`FCMD 0xC4`），推断是告诉 EC"由驱动处理快捷键"。所以要先知道现在不开它时，EC 自己会不会处理这几个键。
-- 风扇：固件里有读转速（0x63、0x64、0x6E）和设定转速、恢复自动（0x68、0x69、0x79）的命令，键盘灯稳定后再做。
+- 风扇：r6 只读（见最上面），等读数核对后，r7 再做设定转速、恢复自动（0x68、0x69、0x79）。
 
 ## 文件
 
@@ -249,11 +378,13 @@ sysctl debug.clevoctl_cmd
 | `Info.plist` | kext 的 Info.plist（匹配 `HACK0C1E`） |
 | `clevoctl.yml` | GitHub Actions 编译 |
 | `SSDT-CLVQ.dsl` / `SSDT-CLVQ.aml` | r2：`Fn` 键灯快捷键，368 字节，md5 `aba938a6027badb4a47137a1996f2d71`，要和改名补丁 `_Q50 to XQ50` 一起用 |
-| `SSDT-CLVK.dsl` / `SSDT-CLVK.aml` | ACPI 表，416 字节，md5 `015309f6ed0797cde0c4f1775216852e`（iasl 编译） |
+| `SSDT-CLVK.dsl` / `SSDT-CLVK.aml` | ACPI 表 r2（r6 起），947 字节，md5 `285fd95f11ffa1b3f7b2c228f75ee658`（iasl 编译）；r1 是 416 字节，md5 `015309f6ed0797cde0c4f1775216852e` |
+| `fanread.sh` | r6：记录 `debug.clevoctl_fans`，`idle` 约 1 分钟，`load` 约 2.5 分钟，输出在桌面 |
 
 ## 参考
 
 - [datasone/ClevoControl](https://github.com/datasone/ClevoControl)：0x67 的命令格式和灯效参数，kext 要经自己的设备调用 WMBB。
 - [FreeJHack/ClevoService](https://github.com/FreeJHack/ClevoService)（BSD 3-Clause）：`CLVE` 转调方法、唤醒后恢复、颜色表。
 - [tuxedocomputers/tuxedo-drivers](https://github.com/tuxedocomputers/tuxedo-drivers)（`clevo_leds.h`、`clevo_interfaces.h`）：0x52 的键盘类型位、单色键盘 0x27 的亮度范围。
+- r6：tuxedo-drivers `clevo_interfaces.h`（0x63、0x64、0x6E 叫 FANINFO1～3，0x68、0x69、0x79 是设定转速、恢复自动、选项）；[tuxedo-control-center](https://github.com/tuxedocomputers/tuxedo-control-center) 的 `src/native-lib/tuxedo_io_lib/tuxedo_io_api.hh`（FANINFO 的占空比在第 0～7 位，温度在第 16～23 位）；ClevoService 的 `SSDT-ClevoService.dsl`（`VEN1`～`VEN3`：EC 0xD0/0xD1、0xD2/0xD3、0xE0/0xE1，转速 = 0x20E6BC ÷ 读数）。
 - [JesseVelden/Clevo-P950HR-Hackintosh](https://github.com/JesseVelden/Clevo-P950HR-Hackintosh)：P950HR 的 DSDT，`WMBB`、`SCMD`（0x67、0x27）和 `GCMD`（0x52）的实现。

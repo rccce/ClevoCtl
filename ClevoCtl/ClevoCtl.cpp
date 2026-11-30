@@ -1,9 +1,10 @@
 /*
- * ClevoCtl.kext r5
+ * ClevoCtl.kext r6
  *
  * Keyboard backlight control for this Clevo laptop (P95x, board family of the P950HR) through the
- * firmware's own WMI methods, the same path Clevo Control Center uses on Windows. Fan control is
- * planned for a later revision. Hackintosh report section 8.16 (problem 14).
+ * firmware's own WMI methods, the same path Clevo Control Center uses on Windows. Fan readings
+ * since r6 (read-only); fan control is planned for a later revision. Hackintosh report
+ * section 8.16 (problem 14).
  *
  * Based on what ClevoControl (github.com/datasone/ClevoControl, 2017) and ClevoService
  * (github.com/FreeJHack/ClevoService, 2019, BSD 3-Clause) found, checked against the Linux driver
@@ -77,7 +78,25 @@
  * New in r5: the saved state is loaded once /options exists: tried at start, then every
  * second for up to 120 s; BootDelayMs after loading it is sent to the keyboard. If a command or a
  * key changes the light before that, the saved state is not applied (the newer change wins).
- * r5 has been compiled and linked with MacKernelSDK on another Mac; it has not run on the target.
+ * r5 ran on the target on 2026-11-30: "NVRAM loaded, restored at boot", boot restores 1.
+ *
+ * New in r6: fan and temperature readings, read-only (fan control comes later, after the
+ * readings are understood). Needs SSDT-CLVK r2 (KGET passes the fan reads, new method KFAN);
+ * with SSDT-CLVK r1 the readings say "blocked" or "no KFAN" and the rest works as in r5.
+ *  - sysctl debug.clevoctl_fans (any user) returns one line: the KFAN bytes (EC RAM mapped at
+ *    0xFF700100: TMP, VGAT, 0x92..0x97, DUT1, DUT2, RPM1..RPM4) and the answers of the WMI get
+ *    commands 0x63, 0x64, 0x6E, 0x6F, 0x70, 0x71.
+ *  - Decoding shown next to the raw values (all to be checked on the target):
+ *      RPM = 2156220 / value, value high byte first (ClevoService VEN1..VEN3: 0xD0/0xD1 CPU fan,
+ *      0xD2/0xD3 GPU fan 1, 0xE0/0xE1 GPU fan 2);
+ *      0x63/0x64/0x6E: bits 0-7 duty 0..255, bits 8-15 temp1, bits 16-23 temp2
+ *      (tuxedo-control-center tuxedo_io_api.hh, ClevoDevice::GetFanInfo / GetFanTemperature);
+ *      DUT1/DUT2 shown as value * 100 / 255 (inferred from the name only).
+ *  - The firmware is asked at most once per FanMinIntervalMs (default 1000 ms); a read sooner
+ *    gets the last line again. Each read is 1 KFAN (memory only) and 6 KGET; each KGET makes the
+ *    firmware write FDAT and FCMD 0xC0, read the answer and write FCMD 0 (the BIOS's own code,
+ *    the same that Control Center runs on Windows). No read while the system goes to sleep.
+ *  - ClevoCtl reads nothing about the fans on its own; only reading the sysctl triggers it.
  */
 
 #include <IOKit/IOService.h>
@@ -98,8 +117,10 @@
 #include <libkern/libkern.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
+#include <kern/clock.h>
+#include <stdarg.h>
 
-#define CCT_VERSION "r5"
+#define CCT_VERSION "r6"
 #define CCT_LOG(fmt, ...) IOLog("ClevoCtl: " fmt "\n", ##__VA_ARGS__)
 
 namespace {
@@ -130,6 +151,47 @@ const ModeName kModes[] = {
 };
 
 enum KeyboardType { kTypeUnknown = 0, kTypeWhite, kTypeRGB };
+
+// Fan readings (r6, read-only). The WMI get commands passed by SSDT-CLVK r2 KGET:
+const UInt32 kFanCmds[6] = {0x63, 0x64, 0x6E, 0x6F, 0x70, 0x71};
+// KFAN package (SSDT-CLVK r2): ECOK, then these EC RAM offsets, then the layout version 2.
+constexpr unsigned kFanBytes = 18;
+constexpr unsigned kFanPackage = kFanBytes + 2;
+constexpr unsigned kFanLayout = 2;
+enum {
+    kFB_TMP = 0, kFB_VGAT, kFB_92, kFB_93, kFB_94, kFB_95, kFB_96, kFB_97,
+    kFB_DUT1, kFB_DUT2, kFB_D0, kFB_D1, kFB_D2, kFB_D3, kFB_D4, kFB_D5, kFB_E0, kFB_E1,
+};
+constexpr UInt32 kRPMFactor = 2156220;       // ClevoService VEN1..VEN3 (0x0020E6BC)
+constexpr size_t kFanTextSize = 900;
+
+UInt32 rpmOf(UInt32 hi, UInt32 lo)
+{
+    UInt32 raw = ((hi & 0xFF) << 8) | (lo & 0xFF);
+    return raw == 0 ? 0 : kRPMFactor / raw;
+}
+
+// Appends to out (size bytes, *len used so far); stops quietly when full.
+__attribute__((format(printf, 4, 5)))
+void appendf(char *out, size_t size, size_t *len, const char *fmt, ...)
+{
+    if (*len >= size)
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(out + *len, size - *len, fmt, ap);
+    va_end(ap);
+    if (n > 0)
+        *len += static_cast<size_t>(n);
+}
+
+UInt64 uptimeMS()
+{
+    uint64_t abs = 0, ns = 0;
+    clock_get_uptime(&abs);
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns / 1000000ULL;
+}
 
 // NVRAM variable ClevoCtlState (r4), little endian, 36 bytes.
 constexpr const char *kNVKey = "ClevoCtlState";
@@ -248,6 +310,7 @@ public:
     // Called by the sysctl handlers (any thread).
     void runCommand(const char *text, char *answer, size_t size);
     void statusText(char *out, size_t size);
+    void fanText(char *out, size_t size);        // r6, read-only
 
 private:
     IOACPIPlatformDevice *acpi {nullptr};
@@ -287,6 +350,14 @@ private:
     bool cycleUsed {false};
     UInt32 keyCount[4] {};               // colour, down, up, toggle
     UInt32 keyOther {0};
+
+    // Fan readings (r6), under lock
+    UInt32 fanMinIntervalMS {1000};
+    volatile bool sleeping {false};
+    UInt64 fanLastMS {0};
+    UInt32 fanReads {0};
+    char fanLast[kFanTextSize] {};
+    void readFans(char *out, size_t size);
 
     // Found at start
     UInt32 caps {0};
@@ -376,6 +447,21 @@ SYSCTL_PROC(_debug, OID_AUTO, clevoctl, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LO
 SYSCTL_PROC(_debug, OID_AUTO, clevoctl_cmd, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
             commandHandler, "A", "ClevoCtl command (root)");
 
+static int fansHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp; (void)arg1; (void)arg2;
+    char buf[kFanTextSize];
+    ClevoCtl *self = gInstance;
+    if (self == nullptr)
+        strlcpy(buf, "ClevoCtl stopped", sizeof(buf));
+    else
+        self->fanText(buf, sizeof(buf));
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, clevoctl_fans, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            fansHandler, "A", "ClevoCtl fan readings (read-only)");
+
 // ---- life cycle ----
 
 bool ClevoCtl::start(IOService *provider)
@@ -418,6 +504,7 @@ bool ClevoCtl::start(IOService *provider)
     gInstance = this;
     sysctl_register_oid(&sysctl__debug_clevoctl);
     sysctl_register_oid(&sysctl__debug_clevoctl_cmd);
+    sysctl_register_oid(&sysctl__debug_clevoctl_fans);
     sysctlRegistered = true;
 
     setProperty("Version", CCT_VERSION);
@@ -456,6 +543,7 @@ void ClevoCtl::free()
 void ClevoCtl::releaseResources()
 {
     if (sysctlRegistered) {
+        sysctl_unregister_oid(&sysctl__debug_clevoctl_fans);
         sysctl_unregister_oid(&sysctl__debug_clevoctl_cmd);
         sysctl_unregister_oid(&sysctl__debug_clevoctl);
         sysctlRegistered = false;
@@ -517,6 +605,11 @@ void ClevoCtl::readOptions()
     flag = OSDynamicCast(OSBoolean, getProperty("Hotkeys"));
     if (flag != nullptr)
         hotkeys = flag->isTrue();
+    OSNumber *fanInterval = OSDynamicCast(OSNumber, getProperty("FanMinIntervalMs"));
+    if (fanInterval != nullptr) {
+        UInt32 v = fanInterval->unsigned32BitValue();
+        fanMinIntervalMS = v < 500 ? 500 : (v > 60000 ? 60000 : v);
+    }
     keyLevelCount = 0;
     OSArray *levels = OSDynamicCast(OSArray, getProperty("KeyLevels"));
     for (unsigned i = 0; levels != nullptr && i < levels->getCount() && keyLevelCount < kMaxLevels; i++) {
@@ -826,15 +919,114 @@ void ClevoCtl::statusText(char *out, size_t size)
              "keyboard %s (%s) | state: %s | calls %u, failures %u, wake restores %u (RestoreOnWake %s) | "
              "keys %s: Fn/ %u, Fn- %u, Fn+ %u, Fn* %u, other %u, dropped %u; %s | "
              "boot: RestoreOnBoot %s, NVRAM %s, writes %u, boot restores %u | "
+             "fans: reads %u (sysctl debug.clevoctl_fans) | "
              "last: %s -> %s",
              CCT_VERSION, (caps & 1) ? "yes" : "no", (caps & 2) ? "yes" : "no", (caps & 4) ? "yes" : "no",
              features1, features2, typeName(type), typeFromConfig ? "from Info.plist" : "from 0x52",
              state, calls, failures, wakeRestores, restoreOnWake ? "yes" : "no",
              hotkeys ? "on" : "off (Hotkeys false)", keyCount[0], keyCount[1], keyCount[2], keyCount[3],
              keyOther, queueDropped, q50,
-             restoreOnBoot ? "yes" : "no", nvStatus, nvWrites, bootRestores,
+             restoreOnBoot ? "yes" : "no", nvStatus, nvWrites, bootRestores, fanReads,
              lastCommand[0] ? lastCommand : "-", lastAnswer[0] ? lastAnswer : "-");
     IOLockUnlock(lock);
+}
+
+// ---- fan readings (r6, read-only) ----
+
+// sysctl thread. At most one firmware read per fanMinIntervalMS; otherwise the last line.
+void ClevoCtl::fanText(char *out, size_t size)
+{
+    IOLockLock(lock);
+    UInt64 now = uptimeMS();
+    bool fresh = fanReads > 0 && now - fanLastMS < fanMinIntervalMS;
+    if (sleeping && fanReads == 0) {
+        strlcpy(out, "fans: not read yet (system going to sleep)", size);
+    } else if (sleeping || fresh) {
+        snprintf(out, size, "%s | cached %u ms (%s)", fanLast, static_cast<UInt32>(now - fanLastMS),
+                 sleeping ? "sleep" : "FanMinIntervalMs");
+    } else {
+        readFans(fanLast, sizeof(fanLast));
+        fanLastMS = now;
+        fanReads++;
+        strlcpy(out, fanLast, size);
+    }
+    IOLockUnlock(lock);
+}
+
+// Under lock. One KFAN (memory reads) and six KGET.
+void ClevoCtl::readFans(char *out, size_t size)
+{
+    size_t len = 0;
+#define add(...) appendf(out, size, &len, __VA_ARGS__)
+    add("ClevoCtl %s fans, read %u", CCT_VERSION, fanReads + 1);
+
+    // KFAN
+    UInt32 b[kFanBytes] = {};
+    bool haveBytes = false;
+    UInt32 ecok = kAnswerNone;
+    OSObject *obj = nullptr;
+    IOReturn ret = acpi->evaluateObject("KFAN", &obj);
+    OSArray *pkg = OSDynamicCast(OSArray, obj);
+    if (ret != kIOReturnSuccess) {
+        add(" | KFAN: ACPI 0x%08x (SSDT-CLVK r1 has no KFAN)", static_cast<UInt32>(ret));
+    } else if (pkg == nullptr || pkg->getCount() != kFanPackage) {
+        add(" | KFAN: unexpected answer (%u elements)", pkg != nullptr ? pkg->getCount() : 0);
+    } else {
+        bool good = true;
+        UInt32 v[kFanPackage] = {};
+        for (unsigned i = 0; i < kFanPackage; i++) {
+            OSNumber *n = OSDynamicCast(OSNumber, pkg->getObject(i));
+            if (n == nullptr)
+                good = false;
+            else
+                v[i] = n->unsigned32BitValue();
+        }
+        if (!good || v[kFanPackage - 1] != kFanLayout) {
+            add(" | KFAN: unexpected elements (layout %u)", v[kFanPackage - 1]);
+        } else {
+            ecok = v[0];
+            for (unsigned i = 0; i < kFanBytes; i++)
+                b[i] = v[i + 1] & 0xFF;
+            haveBytes = true;
+        }
+    }
+    if (obj != nullptr)
+        obj->release();
+    if (haveBytes) {
+        add(" | ECOK %s", ecok == kAnswerNone ? "missing" : (ecok ? "1" : "0 (EC not ready, WMI reads give Ones)"));
+        add(" | TMP %u C, VGAT %u, 0x92-0x97 %02x %02x %02x %02x %02x %02x",
+            b[kFB_TMP], b[kFB_VGAT], b[kFB_92], b[kFB_93], b[kFB_94], b[kFB_95], b[kFB_96], b[kFB_97]);
+        add(" | DUT1 0x%02x (%u%%) DUT2 0x%02x (%u%%)", b[kFB_DUT1], b[kFB_DUT1] * 100 / 255,
+            b[kFB_DUT2], b[kFB_DUT2] * 100 / 255);
+        add(" | rpm 2156220/(hi,lo): RPM1 %u (%02x%02x) RPM2 %u (%02x%02x) RPM3 %u (%02x%02x) RPM4 %u (%02x%02x)",
+            rpmOf(b[kFB_D0], b[kFB_D1]), b[kFB_D0], b[kFB_D1], rpmOf(b[kFB_D2], b[kFB_D3]), b[kFB_D2], b[kFB_D3],
+            rpmOf(b[kFB_E0], b[kFB_E1]), b[kFB_E0], b[kFB_E1], rpmOf(b[kFB_D4], b[kFB_D5]), b[kFB_D4], b[kFB_D5]);
+    }
+
+    // KGET 0x63 .. 0x71
+    if (!(caps & 0x2) && !(caps & 0x1)) {
+        add(" | WMI: no CMDG or WMBB (KCAP 0x%x), not read", caps);
+    } else {
+        for (unsigned i = 0; i < sizeof(kFanCmds) / sizeof(kFanCmds[0]); i++) {
+            UInt32 cmd = kFanCmds[i], val = kAnswerNone;
+            IOReturn r = acpiCall("KGET", cmd, 0, &val);
+            if (r != kIOReturnSuccess) {
+                add(" | 0x%02x ACPI 0x%08x", cmd, static_cast<UInt32>(r));
+            } else if (val == kAnswerBlocked) {
+                add(" | 0x%02x blocked (SSDT-CLVK r1)", cmd);
+            } else if (val == kAnswerNone) {
+                add(" | 0x%02x Ones", cmd);
+            } else if (i < 3) {
+                add(" | 0x%02x 0x%08x (duty %u = %u%%, t1 %u, t2 %u)", cmd, val, val & 0xFF,
+                    (val & 0xFF) * 100 / 255, (val >> 8) & 0xFF, (val >> 16) & 0xFF);
+            } else {
+                add(" | 0x%02x 0x%08x", cmd, val);
+            }
+        }
+    }
+#undef add
+    if (len >= size && size > 4)
+        strlcpy(out + size - 4, "...", 4);
 }
 
 void ClevoCtl::publishStatus()
@@ -852,6 +1044,11 @@ IOReturn ClevoCtl::powerMessage(void *target, void *refCon, UInt32 messageType,
 {
     (void)refCon; (void)provider; (void)messageArgument; (void)argSize;
     ClevoCtl *self = static_cast<ClevoCtl *>(target);
+    if (self != nullptr && messageType == kIOMessageSystemWillSleep)
+        self->sleeping = true;               // r6: no fan reads until the wake
+    if (self != nullptr && (messageType == kIOMessageSystemHasPoweredOn ||
+                            messageType == kIOMessageSystemWillNotSleep))
+        self->sleeping = false;
     if (self != nullptr && messageType == kIOMessageSystemHasPoweredOn && self->restoreOnWake &&
         self->wakeTimer != nullptr)
         self->wakeTimer->setTimeoutMS(self->wakeDelayMS);
