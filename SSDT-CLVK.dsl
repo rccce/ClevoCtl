@@ -7,20 +7,20 @@
  * \_SB.WMI.WMBB directly on the WMI device; it and ClevoService (FreeJHack) both call it through
  * a method of their own device. This table does the same.
  *
- * What it calls (names from this machine: SSDT-BATT.aml references \_SB.WMI with GCMD, HKDR, EVNT,
- * IDTF, INDX and the EC command fields FCMD/FDAT/FBUF/FBF1/FBF2/RINF, the same names as the
- * P950HR DSDT in github.com/JesseVelden/Clevo-P950HR-Hackintosh, whose WMBB is read below; this
- * machine's own DSDT has not been read for this table):
- *  - WMBB (Arg0 instance, Arg1 command, Arg2 argument) sends "set" commands to SCMD; 0x67 is the
- *    RGB keyboard command (on/off, colour per zone, brightness, effects), 0x27 the white keyboard
- *    brightness.
+ * What it calls (read in this machine's DSDT, dsdt/DSDT.aml of 2026-11-30, md5
+ * a4a4fd3ff2af17d489b128487d906fd3, ALASKA "A M I " 0x01072009, the same code as the P950HR DSDT
+ * in github.com/JesseVelden/Clevo-P950HR-Hackintosh):
+ *  - \_SB.WMI.WMBB (Arg0 instance, Arg1 command, Arg2 argument) sends "set" commands to SCMD;
+ *    0x67 is the RGB keyboard command (on/off, colour per zone, brightness, effects) and returns
+ *    0x67; 0x27 is the white keyboard brightness and returns Ones (its block in SCMD has no
+ *    Return, SCMD ends with Return (Ones)).
  *  - "get" commands go to GCMD. On macOS GCMD is replaced by SSDT-BATT, whose Darwin branch calls
  *    CMDG without returning its value, so KGET calls \_SB.WMI.CMDG directly when it exists.
  *  0x52 returns the BIOS features (bit 0x40000000: white-only keyboard, bit 0x00400000: 3-zone RGB
  *  keyboard, chosen by EC RINF bit 4), 0x7A more features, 0x3D the white keyboard brightness.
  *
- * Only the commands listed in KSET and KGET pass; everything else returns Ones without touching
- * the firmware. The device exists only under macOS (_STA); Windows starts with F7 and never sees
+ * Only the commands listed in KSET and KGET pass; everything else returns 0xFFFFFFFE without
+ * touching the firmware (so it cannot be mistaken for the firmware's own Ones). The device exists only under macOS (_STA); Windows starts with F7 and never sees
  * this table. No rename patch is needed: nothing in the firmware is replaced.
  *
  * SSDT-CLVK.aml was compiled from this file with iasl (ACPICA, built from github.com/acpica/acpica
@@ -72,8 +72,8 @@ DefinitionBlock ("", "SSDT", 2, "HACK", "CLVK", 0x00000000)
                 Return (Local0)
             }
 
-            // Set command Arg0 with argument Arg1. Returns the firmware's answer (the command
-            // number on success), Ones if the command is not allowed or WMBB is missing.
+            // Set command Arg0 with argument Arg1. Returns the firmware's answer (0x67 for 0x67,
+            // Ones for 0x27), 0xFFFFFFFE if the command is not allowed or WMBB is missing.
             Method (KSET, 2, Serialized)
             {
                 If (((Arg0 == 0x67) || (Arg0 == 0x27)))
@@ -84,10 +84,10 @@ DefinitionBlock ("", "SSDT", 2, "HACK", "CLVK", 0x00000000)
                     }
                 }
 
-                Return (Ones)
+                Return (0xFFFFFFFE)
             }
 
-            // Get command Arg0 with argument Arg1. Returns the value, Ones if not allowed.
+            // Get command Arg0 with argument Arg1. Returns the value, 0xFFFFFFFE if not allowed.
             Method (KGET, 2, Serialized)
             {
                 If ((((Arg0 == 0x52) || (Arg0 == 0x7A)) || (Arg0 == 0x3D)))
@@ -103,7 +103,7 @@ DefinitionBlock ("", "SSDT", 2, "HACK", "CLVK", 0x00000000)
                     }
                 }
 
-                Return (Ones)
+                Return (0xFFFFFFFE)
             }
         }
     }

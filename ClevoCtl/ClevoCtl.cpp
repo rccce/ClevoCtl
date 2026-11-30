@@ -18,7 +18,10 @@
  *    (tuxedo-drivers: devices <= 7th gen have 5 levels plus off).
  *  - Command 0x52 (get): bit 0x40000000 white-only keyboard, bit 0x00400000 3-zone RGB keyboard.
  * The calls go through SSDT-CLVK (device \_SB.CLVK, _CID "HACK0C1E"): KCAP says which firmware
- * methods exist, KSET passes only 0x67 and 0x27 to \_SB.WMI.WMBB, KGET only 0x52, 0x7A and 0x3D.
+ * methods exist, KSET passes only 0x67 and 0x27 to \_SB.WMI.WMBB, KGET only 0x52, 0x7A and 0x3D;
+ * both return 0xFFFFFFFE for anything else. This machine's DSDT (dsdt/DSDT.aml, 2026-11-30) has
+ * the same WMBB, SCMD and GCMD code as the P950HR DSDT; SCMD answers 0x67 for command 0x67 and
+ * Ones for 0x27 (no Return in that block). Both checked with acpiexec on that DSDT.
  *
  * What r1 does:
  *  - At start it only reads: KCAP, 0x52 and 0x7A. It decides the keyboard type from 0x52 (or from
@@ -36,7 +39,8 @@
  * Kernel log lines start with "ClevoCtl:" (dmesg; kexts injected by OpenCore may not reach the
  * unified log).
  *
- * r1 has been compiled and linked with MacKernelSDK on another Mac; it has not run on the target.
+ * r1 has been compiled and linked with MacKernelSDK on another Mac, and SSDT-CLVK has been run in
+ * acpiexec together with this machine's DSDT and SSDT-BATT; the kext has not run on the target.
  */
 
 #include <IOKit/IOService.h>
@@ -72,7 +76,8 @@ constexpr UInt32 kRGBZone[3] = {0xF0000000, 0xF1000000, 0xF2000000};
 constexpr UInt32 kRGBBrightness = 0xF4000000;
 constexpr UInt32 kRGBStatic = 0x10000000;
 constexpr UInt32 kWhiteMax = 5;
-constexpr UInt32 kAnswerNone = 0xFFFFFFFF;
+constexpr UInt32 kAnswerNone = 0xFFFFFFFF;    // also the firmware's Ones (truncated to 32 bits)
+constexpr UInt32 kAnswerBlocked = 0xFFFFFFFE; // SSDT-CLVK: command not allowed or WMBB missing
 
 struct ModeName {
     const char *name;
@@ -409,10 +414,13 @@ bool ClevoCtl::sendSet(UInt32 cmd, UInt32 arg, char *answer, size_t size)
     UInt32 value = kAnswerNone;
     IOReturn ret = acpiCall("KSET", cmd, arg, &value);
     calls++;
-    if (ret != kIOReturnSuccess || value != cmd) {
+    // What SCMD answers when it took the command (this machine's DSDT): 0x67 returns 0x67; the
+    // 0x27 block has no Return, so SCMD falls through to its final Return (Ones).
+    UInt32 expected = cmd == kCmdWhite ? kAnswerNone : cmd;
+    if (ret != kIOReturnSuccess || value != expected) {
         failures++;
-        snprintf(answer, size, "error: 0x%02x 0x%08x: ACPI 0x%08x, answer 0x%08x", cmd, arg,
-                 static_cast<UInt32>(ret), value);
+        snprintf(answer, size, "error: 0x%02x 0x%08x: ACPI 0x%08x, answer 0x%08x%s", cmd, arg,
+                 static_cast<UInt32>(ret), value, value == kAnswerBlocked ? " (blocked by SSDT-CLVK)" : "");
         CCT_LOG("%s", answer);
         return false;
     }

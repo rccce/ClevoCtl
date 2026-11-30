@@ -1,6 +1,8 @@
 # ClevoCtl r1：在 macOS 下控制键盘灯（风扇以后再做）
 
-对应报告第 8.16 节（问题 14）。r1 只做键盘灯，风扇等键盘灯用顺了再加。r1 已在本地用 MacKernelSDK 编译、链接通过，SSDT 用 iasl 编译通过，都还没在你的 Mac 上运行过。
+对应报告第 8.16 节（问题 14）。r1 只做键盘灯，风扇等键盘灯用顺了再加。r1 已在本地用 MacKernelSDK 编译、链接通过；SSDT 用 iasl 编译，并和你的 DSDT、SSDT-BATT 一起在 ACPICA 的 acpiexec 里实际执行过（见下面"用你的 DSDT 核对"）。kext 还没在你的 Mac 上运行过。
+
+**11-30 晚按你发来的 DSDT 修订（还没装，所以仍叫 r1）：** 0x27 成功时固件回答的是 Ones 而不是 0x27，kext 原来会把它当成失败，已改；SSDT 拦下的命令改为返回 0xFFFFFFFE，免得和固件的 Ones 混淆。`SSDT-CLVK.aml` 的 md5 因此变了，以下面写的为准。
 
 ## 原理
 
@@ -9,7 +11,23 @@
   - [ClevoControl](https://github.com/datasone/ClevoControl)：命令格式（开关、三个区的颜色、亮度、灯效）。它说 kext 直接调用 WMI 设备上的 WMBB 会内核崩溃，所以要在自己的 ACPI 设备里转一道。
   - [ClevoService](https://github.com/FreeJHack/ClevoService)：同样的转法，以及唤醒后重新设置键盘灯。
   - tuxedo-drivers：0x52 的返回值能看出是单色还是三区 RGB 键盘；7 代及更早的单色键盘亮度是 0 到 5。
-- 你这台用的命令接口（推断）：你 EFI 里的 SSDT-BATT 引用的 `\_SB.WMI`、`GCMD`、EC 的 `FCMD`/`FDAT`/`FBUF`/`RINF` 等名字，和网上一份 P950HR 的 DSDT 完全一样。那份 DSDT 的 WMBB 把 0x67、0x27 交给 `SCMD`，0x52 交给 `GCMD`；0x52 按 EC 的 `RINF` 第 4 位回答"单色"或"三区 RGB"。你自己的 DSDT 这次没有读，所以 kext 启动时先查一遍这些方法在不在（`KCAP`），不在就什么都不发。
+- 你这台用的命令接口（已证实，读的是你的 `dsdt/DSDT.aml`，md5 `a4a4fd3ff2af17d489b128487d906fd3`）：`\_SB.WMI.WMBB` 把 0x67、0x27 交给 `SCMD`，0x52、0x7A、0x3D 交给 `GCMD`；`SCMD` 里 0x67 的处理和网上那份 P950HR 的 DSDT 逐行一样。0x52 按 EC 的 `RINF` 第 4 位回答"单色"（0x40000000）或"三区 RGB"（0x00400000）。kext 启动时仍先查一遍这些方法在不在（`KCAP`），不在就什么都不发。
+
+## 用你的 DSDT 核对（11-30 晚）
+
+在 acpiexec 里载入你的 DSDT（先按你 `config.plist` 的 13 条改名补丁改好）、你 EFI 里的 SSDT-BATT 和新的 SSDT-CLVK，逐条执行：
+
+| 调用 | 结果 | 说明 |
+|---|---|---|
+| `KCAP` | 7 | WMBB、CMDG、GCMD 都在 |
+| `KGET 0x52` | 0x00600000 | 走的是 CMDG，有返回值；acpiexec 里 EC 内存全是 0，所以显示 RGB。你机器上的真实值要看 kext 的记录 |
+| `KGET 0x7A` | 0x500A4056 | 有返回值 |
+| `KSET 0x67 0xE007F001`（开）、`0xF000FF00`（左区颜色）、`0xF40000FF`（亮度） | 都是 0x67 | 和 kext 的判断一致 |
+| `KSET 0x27 3` | Ones | 0x27 那段没有 Return，固件落到 `SCMD` 末尾的 `Return (Ones)`；kext 已按这个判断 |
+| `KSET 0x79 …`、`KGET 0x63` | 0xFFFFFFFE | 被 SSDT 拦下，没进固件 |
+| `\_SB.WMI.WMBB 0 0x52 0`（经 SSDT-BATT 的 GCMD） | 没有返回值 | 证实下面说的 SSDT-BATT 的问题 |
+
+`_STA` 在 acpiexec 里是 0，因为 acpiexec 不认 `_OSI ("Darwin")`；你的 SSDT-ADJP、SSDT-BIX 也是这样写的，在 macOS 下已证明可用。
 
 ## 它做什么
 
@@ -17,13 +35,13 @@
   - `KCAP`：返回 WMBB、CMDG、GCMD 三个方法存在与否；
   - `KSET`：只放行 0x67 和 0x27 两个"设置"命令，交给 WMBB；
   - `KGET`：只放行 0x52、0x7A、0x3D 三个"读取"命令。
-  其他命令一律返回 Ones，不碰固件。Windows 用 F7 启动，看不到这张表。不需要改名补丁。
+  其他命令一律返回 0xFFFFFFFE，不碰固件。Windows 用 F7 启动，看不到这张表。不需要改名补丁。
 - **ClevoCtl.kext**：挂在这个设备上。
   - 开机时只读：KCAP、0x52、0x7A。按 0x52 判断键盘类型，键盘灯原样不动。
   - 你用 `sysctl` 发命令时才去改键盘灯，每条命令最多 5 次固件调用。
   - 唤醒后 1.5 秒（`WakeDelayMs`），如果开机以来你发过命令，就把最后的状态重发一遍（`RestoreOnWake`）。没发过命令就什么都不做。
   - 状态用 `sysctl debug.clevoctl` 查看，内核日志以 `ClevoCtl:` 开头（只在 dmesg 里）。
-- **发现的一个小问题（不影响这次）：** SSDT-BATT 在 macOS 下替换了 `GCMD`，但替换后的版本调用 `CMDG` 时没有 `Return`，所以经 WMBB 的"读取"命令在 macOS 下可能拿不到返回值。这是 SSDT-BATT 原来就有的：11-17 你发来的那份就是这样，第 7 版我只改了其中一句 Notify。电池功能不经过这里，不受影响。`KGET` 直接调用 `CMDG` 绕开了它，SSDT-BATT 这次不用动。
+- **发现的一个小问题（不影响这次）：** SSDT-BATT 在 macOS 下替换了 `GCMD`，但替换后的版本调用 `CMDG` 时没有 `Return`，所以经 WMBB 的"读取"命令在 macOS 下拿不到返回值（acpiexec 证实，见上表最后一行）。这是 SSDT-BATT 原来就有的：11-17 你发来的那份就是这样，第 7 版我只改了其中一句 Notify。电池功能不经过这里，不受影响。`KGET` 直接调用 `CMDG` 绕开了它，SSDT-BATT 这次不用动。
 
 ## 编译（GitHub Actions，和 BTWakeGate 同一个仓库即可）
 
@@ -40,7 +58,7 @@
 **建议顺序：** 先按 `BTWakeGate/README.md` 换上 r2、重启、确认 `"Version" = "r2"`，再装这个。ClevoCtl 在你发第一条命令之前，唤醒时什么都不做，不会干扰 r2 的观察（推断）。
 
 1. 先备份整个 EFI 文件夹。
-2. 把 `SSDT-CLVK.aml` 放进 `EFI/OC/ACPI/`（md5 `a8d5b023506a648f82703645488cf50c`），把 `ClevoCtl.kext` 放进 `EFI/OC/Kexts/`。
+2. 把 `SSDT-CLVK.aml` 放进 `EFI/OC/ACPI/`（416 字节，md5 `015309f6ed0797cde0c4f1775216852e`），把 `ClevoCtl.kext` 放进 `EFI/OC/Kexts/`。
 3. `config.plist` → `ACPI → Add` 最后新增一项：
 
 | 键 | 值 |
@@ -139,7 +157,7 @@ sysctl debug.clevoctl_cmd
 ## 还没做的
 
 - 开机自动恢复上次的设置（ClevoService 用 NVRAM 存，下一版再加）。
-- Fn 快捷键（看你测试第 4 项的结果）。
+- Fn 快捷键（看你测试第 4 项的结果）。你的 DSDT 里，这几个键经 EC 事件 `_Q50` 读 `OEM4`（0x80 换色、0x81 调暗、0x82 调亮、0x9F 开关），但只有 `\_SB.WMI.HKDR` 为 1 时才通知系统；HKDR 要由命令 0x46 打开，这条命令同时会给 EC 发一条指令（`FDAT 5`、`FBUF 1`、`FCMD 0xC4`），推断是告诉 EC"由驱动处理快捷键"。所以要先知道现在不开它时，EC 自己会不会处理这几个键。
 - 风扇：固件里有读转速（0x63、0x64、0x6E）和设定转速、恢复自动（0x68、0x69、0x79）的命令，键盘灯稳定后再做。
 
 ## 文件
@@ -149,7 +167,7 @@ sysctl debug.clevoctl_cmd
 | `ClevoCtl.cpp` | kext 源码 |
 | `Info.plist` | kext 的 Info.plist（匹配 `HACK0C1E`） |
 | `clevoctl.yml` | GitHub Actions 编译 |
-| `SSDT-CLVK.dsl` / `SSDT-CLVK.aml` | ACPI 表，408 字节，md5 `a8d5b023506a648f82703645488cf50c`（iasl 编译） |
+| `SSDT-CLVK.dsl` / `SSDT-CLVK.aml` | ACPI 表，416 字节，md5 `015309f6ed0797cde0c4f1775216852e`（iasl 编译） |
 
 ## 参考
 
