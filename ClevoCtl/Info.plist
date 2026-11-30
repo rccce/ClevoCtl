@@ -26,6 +26,8 @@
 	<dict>
 		<key>ClevoCtl</key>
 		<dict>
+			<key>BootDelayMs</key>
+			<integer>5000</integer>
 			<key>CFBundleIdentifier</key>
 			<string>local.ClevoCtl</string>
 			<key>ColorCycle</key>
@@ -61,6 +63,8 @@
 			</array>
 			<key>KeyboardType</key>
 			<string>auto</string>
+			<key>RestoreOnBoot</key>
+			<true/>
 			<key>RestoreOnWake</key>
 			<true/>
 			<key>WakeDelayMs</key>

@@ -1,5 +1,5 @@
 /*
- * ClevoCtl.kext r3
+ * ClevoCtl.kext r4
  *
  * Keyboard backlight control for this Clevo laptop (P95x, board family of the P950HR) through the
  * firmware's own WMI methods, the same path Clevo Control Center uses on Windows. Fan control is
@@ -59,12 +59,24 @@
  * New in r3: ColorCycle entries may also be "mode NAME" (an effect from the mode command), so Fn /
  * can step through effects too. The default cycle is the 8 colours of r2 followed by breathe,
  * cycle, wave and random. "mode static" in the cycle sends the last colours again.
- * r3 has been compiled and linked with MacKernelSDK on another Mac; it has not run on the target.
+ * r3 ran on the target on 2026-11-30: the effects in the Fn / cycle worked. After a shutdown and
+ * power-on the light showed the last colour until macOS loaded, then went back to its old state
+ * (the user's report). Which component resets it is not known; the firmware's own _REG writes the
+ * EC only for OSYS 0x03E8, and ClevoCtl only reads at start.
+ *
+ * New in r4: the state is kept across a shutdown, as ClevoService does. 3 s after the last change
+ * (command or key) it is written to the NVRAM variable ClevoCtlState (36 bytes, only if it changed);
+ * at start the variable is read and, BootDelayMs (default 5000) later, sent to the keyboard with the
+ * same calls as after a wake. RestoreOnBoot false turns this off; the command "forget" deletes the
+ * variable. The status shows the NVRAM result and the number of boot restores.
+ * r4 has been compiled and linked with MacKernelSDK on another Mac; it has not run on the target.
  */
 
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/c++/OSData.h>
 #include <IOKit/acpi/IOACPITypes.h>
 #include <libkern/c++/OSArray.h>
 #include <IOKit/IOWorkLoop.h>
@@ -79,7 +91,7 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 
-#define CCT_VERSION "r3"
+#define CCT_VERSION "r4"
 #define CCT_LOG(fmt, ...) IOLog("ClevoCtl: " fmt "\n", ##__VA_ARGS__)
 
 namespace {
@@ -110,6 +122,30 @@ const ModeName kModes[] = {
 };
 
 enum KeyboardType { kTypeUnknown = 0, kTypeWhite, kTypeRGB };
+
+// NVRAM variable ClevoCtlState (r4), little endian, 36 bytes.
+constexpr const char *kNVKey = "ClevoCtlState";
+constexpr UInt32 kNVMagic = 0x31544343;      // "CCT1"
+constexpr UInt32 kSaveDelayMS = 3000;
+struct __attribute__((packed)) SavedState {
+    UInt32 magic;
+    UInt8 on, levelSet, colorsSet, modeSet;
+    UInt32 level;
+    UInt32 colors[3];
+    UInt32 modeArg;
+    UInt8 cycleIndex, cycleUsed, type, reserved;
+    UInt32 check;                            // sum of the words above, plus 1
+};
+static_assert(sizeof(SavedState) == 36, "SavedState layout");
+
+UInt32 stateCheck(const SavedState &st)
+{
+    const UInt32 *w = reinterpret_cast<const UInt32 *>(&st);
+    UInt32 sum = 1;
+    for (unsigned i = 0; i < sizeof(SavedState) / 4 - 1; i++)
+        sum += w[i];
+    return sum;
+}
 
 constexpr UInt32 kKeyColor = 0x80;           // Fn /
 constexpr UInt32 kKeyDown = 0x81;            // Fn -
@@ -221,6 +257,15 @@ private:
     // Options (Info.plist)
     bool restoreOnWake {true};
     UInt32 wakeDelayMS {1500};
+    bool restoreOnBoot {true};
+    UInt32 bootDelayMS {5000};
+    IOTimerEventSource *saveTimer {nullptr};
+    IOTimerEventSource *bootTimer {nullptr};
+    SavedState lastSaved {};
+    bool lastSavedValid {false};
+    UInt32 bootRestores {0};
+    UInt32 nvWrites {0};
+    char nvStatus[64] {"not read"};
     KeyboardType configuredType {kTypeUnknown};   // from KeyboardType; unknown = auto
     bool hotkeys {true};
     UInt32 keyLevels[kMaxLevels] {};
@@ -266,6 +311,11 @@ private:
     bool sendColors(const UInt32 c[3], char *answer, size_t size);
 
     static void keyTimerFired(OSObject *owner, IOTimerEventSource *sender);
+    static void saveTimerFired(OSObject *owner, IOTimerEventSource *sender);
+    static void bootTimerFired(OSObject *owner, IOTimerEventSource *sender);
+    void loadSaved();
+    void scheduleSave();
+    void fillSaved(SavedState &st);
     static void wakeTimerFired(OSObject *owner, IOTimerEventSource *sender);
     static IOReturn powerMessage(void *target, void *refCon, UInt32 messageType,
                                  IOService *provider, void *messageArgument, vm_size_t argSize);
@@ -281,7 +331,7 @@ static char gCmdAnswer[256] = "no command yet";
 static int statusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
-    char buf[800];
+    char buf[960];
     ClevoCtl *self = gInstance;
     if (self == nullptr)
         strlcpy(buf, "ClevoCtl stopped", sizeof(buf));
@@ -331,12 +381,18 @@ bool ClevoCtl::start(IOService *provider)
     workLoop = IOWorkLoop::workLoop();
     if (workLoop != nullptr)
         wakeTimer = IOTimerEventSource::timerEventSource(this, &ClevoCtl::wakeTimerFired);
-    if (workLoop != nullptr)
+    if (workLoop != nullptr) {
         keyTimer = IOTimerEventSource::timerEventSource(this, &ClevoCtl::keyTimerFired);
+        saveTimer = IOTimerEventSource::timerEventSource(this, &ClevoCtl::saveTimerFired);
+        bootTimer = IOTimerEventSource::timerEventSource(this, &ClevoCtl::bootTimerFired);
+    }
     queueLock = IOSimpleLockAlloc();
     if (lock == nullptr || queueLock == nullptr || wakeTimer == nullptr || keyTimer == nullptr ||
+        saveTimer == nullptr || bootTimer == nullptr ||
         workLoop->addEventSource(wakeTimer) != kIOReturnSuccess ||
-        workLoop->addEventSource(keyTimer) != kIOReturnSuccess) {
+        workLoop->addEventSource(keyTimer) != kIOReturnSuccess ||
+        workLoop->addEventSource(saveTimer) != kIOReturnSuccess ||
+        workLoop->addEventSource(bootTimer) != kIOReturnSuccess) {
         CCT_LOG("could not create the lock or the work loop");
         releaseResources();
         IOService::stop(provider);
@@ -344,6 +400,7 @@ bool ClevoCtl::start(IOService *provider)
     }
     readOptions();
     probe();
+    loadSaved();
 
     powerNotifier = registerPrioritySleepWakeInterest(&ClevoCtl::powerMessage, this, nullptr);
     if (powerNotifier == nullptr)
@@ -357,7 +414,7 @@ bool ClevoCtl::start(IOService *provider)
     setProperty("Version", CCT_VERSION);
     publishStatus();
     registerService();
-    char buf[800];
+    char buf[960];
     statusText(buf, sizeof(buf));
     CCT_LOG("%s", buf);
     return true;
@@ -396,6 +453,16 @@ void ClevoCtl::releaseResources()
         powerNotifier->remove();
         powerNotifier = nullptr;
     }
+    IOTimerEventSource **extra[2] = {&saveTimer, &bootTimer};
+    for (IOTimerEventSource **t : extra) {
+        if (*t != nullptr) {
+            (*t)->cancelTimeout();
+            if (workLoop != nullptr)
+                workLoop->removeEventSource(*t);
+            (*t)->release();
+            *t = nullptr;
+        }
+    }
     if (keyTimer != nullptr) {
         keyTimer->cancelTimeout();
         if (workLoop != nullptr)
@@ -421,6 +488,14 @@ void ClevoCtl::readOptions()
     OSBoolean *flag = OSDynamicCast(OSBoolean, getProperty("RestoreOnWake"));
     if (flag != nullptr)
         restoreOnWake = flag->isTrue();
+    flag = OSDynamicCast(OSBoolean, getProperty("RestoreOnBoot"));
+    if (flag != nullptr)
+        restoreOnBoot = flag->isTrue();
+    OSNumber *bootDelay = OSDynamicCast(OSNumber, getProperty("BootDelayMs"));
+    if (bootDelay != nullptr) {
+        UInt32 v = bootDelay->unsigned32BitValue();
+        bootDelayMS = v < 500 ? 500 : (v > 30000 ? 30000 : v);
+    }
     OSNumber *number = OSDynamicCast(OSNumber, getProperty("WakeDelayMs"));
     if (number != nullptr) {
         UInt32 v = number->unsigned32BitValue();
@@ -577,7 +652,7 @@ void ClevoCtl::runCommand(const char *text, char *answer, size_t size)
     char *w[5] = {};
     unsigned n = splitWords(buf, w, 5);
     if (n == 0) {
-        snprintf(answer, size, "usage: on | off | level N | color RRGGBB [RRGGBB RRGGBB] | mode NAME | raw 67|27 HEX | refresh");
+        snprintf(answer, size, "usage: on | off | level N | color RRGGBB [RRGGBB RRGGBB] | mode NAME | raw 67|27 HEX | refresh | forget");
         return;
     }
 
@@ -588,6 +663,24 @@ void ClevoCtl::runCommand(const char *text, char *answer, size_t size)
     bool white = type == kTypeWhite;
     if (!(caps & 0x1)) {
         snprintf(answer, size, "error: no \\_SB.WMI.WMBB (KCAP 0x%x); nothing sent", caps);
+    } else if (strcmp(w[0], "forget") == 0 && n == 1) {
+        bool removed = false;
+        IORegistryEntry *nv = IORegistryEntry::fromPath("/options", gIODTPlane);
+        if (nv != nullptr) {
+            nv->removeProperty(kNVKey);
+            OSObject *left = nv->copyProperty(kNVKey);
+            removed = left == nullptr;
+            if (left != nullptr)
+                left->release();
+            nv->release();
+        }
+        lastSavedValid = false;
+        if (saveTimer != nullptr)
+            saveTimer->cancelTimeout();
+        strlcpy(nvStatus, removed ? "deleted (forget)" : "delete failed", sizeof(nvStatus));
+        snprintf(answer, size, removed ? "ok: NVRAM state deleted; the next change is saved again"
+                                       : "error: could not delete the NVRAM variable");
+        ok = removed;
     } else if (strcmp(w[0], "refresh") == 0 && n == 1) {
         UInt32 v;
         if (acpiCall("KGET", kGetFeatures1, 0, &v) == kIOReturnSuccess) features1 = v;
@@ -678,8 +771,11 @@ void ClevoCtl::runCommand(const char *text, char *answer, size_t size)
     } else {
         snprintf(answer, size, "error: unknown command '%s'", text);
     }
-    if (ok && strcmp(w[0], "raw") != 0 && strcmp(w[0], "refresh") != 0)
+    bool changed = ok && strcmp(w[0], "raw") != 0 && strcmp(w[0], "refresh") != 0 && strcmp(w[0], "forget") != 0;
+    if (changed) {
         haveState = true;
+        scheduleSave();
+    }
     strlcpy(lastAnswer, answer, sizeof(lastAnswer));
     IOLockUnlock(lock);
     publishStatus();
@@ -716,19 +812,21 @@ void ClevoCtl::statusText(char *out, size_t size)
              "ClevoCtl %s | firmware WMBB %s, CMDG %s, GCMD %s | features1 0x%08x features2 0x%08x | "
              "keyboard %s (%s) | state: %s | calls %u, failures %u, wake restores %u (RestoreOnWake %s) | "
              "keys %s: Fn/ %u, Fn- %u, Fn+ %u, Fn* %u, other %u, dropped %u; %s | "
+             "boot: RestoreOnBoot %s, NVRAM %s, writes %u, boot restores %u | "
              "last: %s -> %s",
              CCT_VERSION, (caps & 1) ? "yes" : "no", (caps & 2) ? "yes" : "no", (caps & 4) ? "yes" : "no",
              features1, features2, typeName(type), typeFromConfig ? "from Info.plist" : "from 0x52",
              state, calls, failures, wakeRestores, restoreOnWake ? "yes" : "no",
              hotkeys ? "on" : "off (Hotkeys false)", keyCount[0], keyCount[1], keyCount[2], keyCount[3],
              keyOther, queueDropped, q50,
+             restoreOnBoot ? "yes" : "no", nvStatus, nvWrites, bootRestores,
              lastCommand[0] ? lastCommand : "-", lastAnswer[0] ? lastAnswer : "-");
     IOLockUnlock(lock);
 }
 
 void ClevoCtl::publishStatus()
 {
-    char buf[800];
+    char buf[960];
     statusText(buf, sizeof(buf));
     setProperty("Status", buf);
     setProperty("Keyboard", typeName(type));
@@ -912,12 +1010,137 @@ void ClevoCtl::handleKey(UInt32 code)
     } else {
         what = "ignored, not a backlight key";
     }
-    if (ok)
+    if (ok) {
         haveState = true;
+        scheduleSave();
+    }
     char line[200];
     snprintf(line, sizeof(line), "key 0x%02x: %s%s%s", code, what, answer[0] ? ": " : "", answer);
     strlcpy(lastCommand, "(key)", sizeof(lastCommand));
     strlcpy(lastAnswer, line, sizeof(lastAnswer));
     IOLockUnlock(lock);
     CCT_LOG("%s", line);
+}
+
+// ---- state across a shutdown (r4) ----
+
+// Under lock.
+void ClevoCtl::fillSaved(SavedState &st)
+{
+    bzero(&st, sizeof(st));
+    st.magic = kNVMagic;
+    st.on = stateOn;
+    st.levelSet = levelSet;
+    st.colorsSet = colorsSet;
+    st.modeSet = modeSet;
+    st.level = level;
+    for (unsigned z = 0; z < 3; z++)
+        st.colors[z] = colors[z];
+    st.modeArg = modeArg;
+    st.cycleIndex = static_cast<UInt8>(cycleIndex);
+    st.cycleUsed = cycleUsed;
+    st.type = static_cast<UInt8>(type);
+    st.check = stateCheck(st);
+}
+
+// Under lock.
+void ClevoCtl::scheduleSave()
+{
+    if (restoreOnBoot && saveTimer != nullptr)
+        saveTimer->setTimeoutMS(kSaveDelayMS);   // the last change in 3 s wins (key repeat)
+}
+
+// At start, before the sysctls exist: no lock needed yet.
+void ClevoCtl::loadSaved()
+{
+    IORegistryEntry *nv = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (nv == nullptr) {
+        strlcpy(nvStatus, "no /options (no NVRAM)", sizeof(nvStatus));
+        return;
+    }
+    OSObject *obj = nv->copyProperty(kNVKey);
+    nv->release();
+    OSData *data = OSDynamicCast(OSData, obj);
+    SavedState st {};
+    if (data == nullptr) {
+        strlcpy(nvStatus, "nothing saved yet", sizeof(nvStatus));
+    } else if (data->getLength() != sizeof(st)) {
+        snprintf(nvStatus, sizeof(nvStatus), "ignored, %u bytes", data->getLength());
+    } else {
+        bcopy(data->getBytesNoCopy(), &st, sizeof(st));
+        if (st.magic != kNVMagic || st.check != stateCheck(st) || st.type != static_cast<UInt8>(type)) {
+            strlcpy(nvStatus, "ignored, not valid for this keyboard", sizeof(nvStatus));
+        } else {
+            stateOn = st.on != 0;
+            levelSet = st.levelSet != 0;
+            colorsSet = st.colorsSet != 0;
+            modeSet = st.modeSet != 0;
+            level = st.level > 255 ? 255 : st.level;
+            for (unsigned z = 0; z < 3; z++)
+                colors[z] = st.colors[z] & 0xFFFFFF;
+            modeArg = st.modeArg;
+            cycleIndex = st.cycleIndex < cycleCount ? st.cycleIndex : 0;
+            cycleUsed = st.cycleUsed != 0;
+            haveState = true;
+            lastSaved = st;
+            lastSavedValid = true;
+            strlcpy(nvStatus, restoreOnBoot ? "loaded" : "loaded, not applied (RestoreOnBoot false)", sizeof(nvStatus));
+            if (restoreOnBoot && (caps & 1) && bootTimer != nullptr)
+                bootTimer->setTimeoutMS(bootDelayMS);
+        }
+    }
+    if (obj != nullptr)
+        obj->release();
+}
+
+void ClevoCtl::saveTimerFired(OSObject *owner, IOTimerEventSource *sender)
+{
+    (void)sender;
+    ClevoCtl *self = OSDynamicCast(ClevoCtl, owner);
+    if (self == nullptr)
+        return;
+    IOLockLock(self->lock);
+    SavedState st;
+    self->fillSaved(st);
+    bool same = self->lastSavedValid && memcmp(&st, &self->lastSaved, sizeof(st)) == 0;
+    IOLockUnlock(self->lock);
+    if (same)
+        return;
+    bool ok = false;
+    IORegistryEntry *nv = IORegistryEntry::fromPath("/options", gIODTPlane);
+    OSData *data = OSData::withBytes(&st, sizeof(st));
+    if (nv != nullptr && data != nullptr)
+        ok = nv->setProperty(kNVKey, data);
+    if (data != nullptr)
+        data->release();
+    if (nv != nullptr)
+        nv->release();
+    IOLockLock(self->lock);
+    if (ok) {
+        self->lastSaved = st;
+        self->lastSavedValid = true;
+        self->nvWrites++;
+    }
+    strlcpy(self->nvStatus, ok ? "saved" : "write failed", sizeof(self->nvStatus));
+    IOLockUnlock(self->lock);
+    if (!ok)
+        CCT_LOG("could not write the NVRAM variable %s", kNVKey);
+    self->publishStatus();
+}
+
+void ClevoCtl::bootTimerFired(OSObject *owner, IOTimerEventSource *sender)
+{
+    (void)sender;
+    ClevoCtl *self = OSDynamicCast(ClevoCtl, owner);
+    if (self == nullptr)
+        return;
+    IOLockLock(self->lock);
+    char answer[160];
+    answer[0] = '\0';
+    bool done = self->haveState && (self->caps & 1) && self->applyState(answer, sizeof(answer));
+    self->bootRestores++;
+    strlcpy(self->nvStatus, done ? "loaded, restored at boot" : "loaded, boot restore failed", sizeof(self->nvStatus));
+    IOLockUnlock(self->lock);
+    CCT_LOG("boot restore %s%s%s", done ? "done" : "failed", answer[0] ? ": " : "", answer);
+    self->publishStatus();
 }
