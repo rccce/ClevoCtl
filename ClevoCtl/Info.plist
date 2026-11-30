@@ -28,12 +28,33 @@
 		<dict>
 			<key>CFBundleIdentifier</key>
 			<string>local.ClevoCtl</string>
+			<key>ColorCycle</key>
+			<array>
+				<string>ffffff</string>
+				<string>ff0000</string>
+				<string>00ff00</string>
+				<string>0000ff</string>
+				<string>ffff00</string>
+				<string>00ffff</string>
+				<string>ff00ff</string>
+				<string>ff0000 00ff00 0000ff</string>
+			</array>
+			<key>Hotkeys</key>
+			<true/>
 			<key>IOClass</key>
 			<string>ClevoCtl</string>
 			<key>IONameMatch</key>
 			<string>HACK0C1E</string>
 			<key>IOProviderClass</key>
 			<string>IOACPIPlatformDevice</string>
+			<key>KeyLevels</key>
+			<array>
+				<integer>32</integer>
+				<integer>64</integer>
+				<integer>128</integer>
+				<integer>192</integer>
+				<integer>255</integer>
+			</array>
 			<key>KeyboardType</key>
 			<string>auto</string>
 			<key>RestoreOnWake</key>

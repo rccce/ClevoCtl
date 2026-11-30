@@ -1,8 +1,26 @@
-# ClevoCtl r1：在 macOS 下控制键盘灯（风扇以后再做）
+# ClevoCtl r2：在 macOS 下控制键盘灯（风扇以后再做）
 
-对应报告第 8.16 节（问题 14）。r1 只做键盘灯，风扇等键盘灯用顺了再加。r1 已在本地用 MacKernelSDK 编译、链接通过；SSDT 用 iasl 编译，并和你的 DSDT、SSDT-BATT 一起在 ACPICA 的 acpiexec 里实际执行过（见下面"用你的 DSDT 核对"）。kext 还没在你的 Mac 上运行过。
+对应报告第 8.16 节（问题 14）。风扇等键盘灯用顺了再加。
 
-**11-30 晚按你发来的 DSDT 修订（还没装，所以仍叫 r1）：** 0x27 成功时固件回答的是 Ones 而不是 0x27，kext 原来会把它当成失败，已改；SSDT 拦下的命令改为返回 0xFFFFFFFE，免得和固件的 Ones 混淆。`SSDT-CLVK.aml` 的 md5 因此变了，以下面写的为准。
+## r2 改了什么（11-30 晚）
+
+**r1 的实测（你 11-30 晚的结果）：** 键盘是三区 RGB（0x52 = 0x00600000），三个固件方法都在；`off`、`on`、`level 64`、`level 255`、单色和三色 `color`、`mode breathe`、`mode static` 都回答 `ok:`，键盘基本照做。Fn 加小键盘的 `/ * - +` 没有反应。`dmesg` 里没有 `ClevoCtl:` 行：r1 只在开机和出错时记日志，开机那一行推断已经被挤出内核日志缓冲区，不是问题。
+
+**为什么快捷键没反应（读你的 DSDT，已证实）：** 这几个键由 EC 发出查询 `_Q50`，事件码放在 EC 的 `OEM4`（0x80 换色、0x81 调暗、0x82 调亮、0x9F 开关）。`_Q50` 只有在 `\_SB.WMI.HKDR` 为 1 时才往系统送，否则直接丢掉；HKDR 由命令 0x46 打开，Windows 下 Control Center 会发，macOS 下没人发。键在 macOS 下没反应，说明 EC 自己不处理这几个键（你的测试证实），全靠驱动。
+
+**改法（和 ClevoService 一样）：**
+- 新表 `SSDT-CLVQ.aml` 加一条改名补丁 `_Q50 to XQ50`：macOS 下由新的 `_Q50` 先读 `OEM4`，是这 4 个码就通知 `\_SB.CLVK`，其他码照旧交给原来的方法（现在叫 XQ50）。不发 0x46，不动 HKDR。
+- 新表单独一张：万一补丁没加、这张表加载失败，SSDT-CLVK 和 r1 的 sysctl 命令照常可用。
+- `ClevoCtl.kext` r2 收到通知后像 Control Center 那样处理：`Fn *` 开关，`Fn -`、`Fn +` 按 `KeyLevels`（默认 32、64、128、192、255）降一级或升一级，`Fn /` 按 `ColorCycle` 换下一种颜色（默认白、红、绿、蓝、黄、青、品红，最后一种是左红中绿右蓝）。灯关着时调亮度和换色的键不起作用（和 ClevoService 一样）。
+- 开机以来没发过命令时，kext 不知道键盘灯的实际状态，按"开着、最亮、颜色未知"算：如果开机时灯其实是关的，第一次按 `Fn *` 看不出变化，再按一次就开了。
+- 按键后的状态和 sysctl 命令一样记着，唤醒后照样重发。
+- `sysctl debug.clevoctl` 多了一段 `keys ...`：每个键被处理的次数，以及 `_Q50 seen N times, last code 0x..`（SSDT-CLVQ 收到的 EC 查询次数和最后一个码）。按键没反应时，看这两个数就知道是 EC 没发事件，还是事件到了没处理。
+
+**已核对：** kext 本地编译、链接通过，没有警告。SSDT-CLVQ 用 iasl 编译，368 字节，md5 `aba938a6027badb4a47137a1996f2d71`。在 acpiexec 里载入你的 DSDT（打上 `config.plist` 的 13 条补丁和 `_Q50 to XQ50`）、SSDT-BATT、SSDT-CLVK、SSDT-CLVQ，模拟 EC 依次给出 0x80、0x81、0x82、0x9F、0x74：前 4 个都通知到了 `\_SB.CLVK`，0x74 交给了原方法，`KQ50` 从 0x180 数到 0x574。`_Q50` 的字节 `5F51353000` 在你的 DSDT 里只出现 1 次，9 张 SSDT 里都没有。kext 收到通知这一环（`kIOACPIMessageDeviceNotification`）在 macOS 上还没验证，依据是 ClevoService 用的同一机制（推断）。
+
+## r1 的改动（保留）
+
+**11-30 晚按你发来的 DSDT 修订：** 0x27 成功时固件回答的是 Ones 而不是 0x27，kext 原来会把它当成失败，已改；SSDT 拦下的命令改为返回 0xFFFFFFFE，免得和固件的 Ones 混淆。`SSDT-CLVK.aml` 的 md5 因此变了，以下面写的为准。
 
 ## 原理
 
@@ -55,6 +73,39 @@
 
 ## 安装
 
+### 从 r1 换成 r2（你现在的情况）
+
+1. 先备份整个 EFI 文件夹。仓库里更新 `ClevoCtl/ClevoCtl.cpp` 和 `ClevoCtl/Info.plist`（`clevoctl.yml` 没变），编译出新的 `ClevoCtl.kext`。
+2. 用新的 `ClevoCtl.kext` 整个替换 `EFI/OC/Kexts/ClevoCtl.kext`（`config.plist` 里 kext 那一项不用改）。
+3. 把 `SSDT-CLVQ.aml` 放进 `EFI/OC/ACPI/`（368 字节，md5 `aba938a6027badb4a47137a1996f2d71`）。`SSDT-CLVK.aml` 不用换。
+4. `config.plist` → `ACPI → Add` 最后新增一项：
+
+| 键 | 值 |
+|---|---|
+| Comment | CLVQ: Fn backlight keys for ClevoCtl (pair with _Q50 to XQ50) |
+| Enabled | True |
+| Path | SSDT-CLVQ.aml |
+
+5. `config.plist` → `ACPI → Patch` 最后新增一项（和 SSDT-CLVQ 必须一起加）：
+
+| 键 | 值 |
+|---|---|
+| Comment | _Q50 to XQ50 (pair with SSDT-CLVQ) |
+| Enabled | True |
+| TableSignature | 44534454（即 DSDT） |
+| Find | 5F51353000 |
+| Replace | 5851353000 |
+| Count | 1 |
+| 其余（Skip、Limit、Mask、ReplaceMask、OemTableId、TableLength、Base、BaseSkip） | 0 或留空 |
+
+`5F51353000` 是 `_Q50` 加它的参数字节，在你的 DSDT 里只出现 1 次；和现有的 13 条补丁不重叠（你已有 `_Q11`、`_Q12`、`_Q15` 的改名，没有 `_Q50`）。
+
+6. 重启，做下面"r2 的测试"。
+
+**回退到 r1：** 把这两项的 `Enabled` 改成 False，放回备份的 r1 kext，重启。
+
+### 第一次安装（r1 时的步骤，保留）
+
 **建议顺序：** 先按 `BTWakeGate/README.md` 换上 r2、重启、确认 `"Version" = "r2"`，再装这个。ClevoCtl 在你发第一条命令之前，唤醒时什么都不做，不会干扰 r2 的观察（推断）。
 
 1. 先备份整个 EFI 文件夹。
@@ -95,7 +146,7 @@ sysctl debug.clevoctl
 | `keyboard unknown` | 0x52 没读到，把整行发我，我再看 |
 | `unknown oid 'debug.clevoctl'` | kext 没加载：看 `ioreg -p IOACPIPlane -w0 \| grep -i clvk` 有没有设备，以及 `kmutil showloaded \| grep -i clevo`，都发我 |
 
-## 测试（会改键盘灯，每条约 1 秒）
+## r1 的命令测试（会改键盘灯，每条约 1 秒）
 
 每条命令之后看一下键盘。终端会打印一行 `debug.clevoctl_cmd: 上一条的回答 -> 这一条的回答`，`->` 后面以 `ok:` 或 `error:` 开头：
 
@@ -133,6 +184,23 @@ sysctl debug.clevoctl_cmd
 3. `sudo dmesg | grep ClevoCtl` 的输出；
 4. 顺便试一下 Fn 加小键盘的 `/`、`*`、`-`、`+`（Windows 下调键盘灯的那几个键），在 macOS 下现在有没有反应。下一版要不要接管这几个键，看这个结果。
 
+## r2 的测试
+
+1. 只读确认：`sysctl debug.clevoctl`。开头应是 `ClevoCtl r2`，`keys on`，末尾有 `_Q50 seen 0 times`（或几次）。看到 `SSDT-CLVQ not loaded` 就是新表没加载：检查 `Path`、`Enabled`，以及改名补丁有没有加。
+2. 依次按 `Fn *`（关）、`Fn *`（开）、`Fn -` 两下、`Fn +` 两下、`Fn /` 三下，每次看键盘。
+3. 再运行一次 `sysctl debug.clevoctl`，以及 `sudo dmesg | grep ClevoCtl`（这次每按一下都有一行）。
+4. 合盖睡 1 分钟再开，看键盘灯是不是还是最后的样子（r1 这一项还没测）。
+5. 顺便按一下其他 Fn 组合（比如调屏幕亮度、飞行模式），确认它们和以前一样。
+
+把每一步键盘的表现和第 3 步的两段输出发我。上次你说 r1 的命令"基本符合预期"，哪条和预期不完全一样也请写一下。
+
+| 看到 | 说明 |
+|---|---|
+| 按键有反应，`keys` 计数增加 | 这条路通了 |
+| 按键没反应，`_Q50 seen` 增加，`keys` 计数不变 | 事件到了 SSDT-CLVQ，但 kext 没收到通知，告诉我 |
+| 按键没反应，`_Q50 seen` 不变 | EC 没有为这几个键发查询，下一步要发 0x46（Control Center 的做法） |
+| 其他 Fn 键不正常了 | 先把两项 `Enabled` 改成 False 回退，再告诉我 |
+
 ## 看结果
 
 | 现象 | 说明 |
@@ -150,6 +218,9 @@ sysctl debug.clevoctl_cmd
 
 | 键 | 默认 | 含义 |
 |---|---|---|
+| `Hotkeys` | true | r2：处理 `Fn / * - +` |
+| `KeyLevels` | 32, 64, 128, 192, 255 | r2：`Fn -`、`Fn +` 的亮度档位（RGB 键盘，递增，1 到 255）；单色键盘固定 1 到 5 |
+| `ColorCycle` | 白 红 绿 蓝 黄 青 品红，左红中绿右蓝 | r2：`Fn /` 依次换的颜色，每项一个 `RRGGBB` 或三个（左 中 右），最多 12 项 |
 | `KeyboardType` | `auto` | `auto` 按 0x52 判断；0x52 认错时可写 `rgb` 或 `white` |
 | `RestoreOnWake` | true | 唤醒后重发最后的状态（只在开机以来发过命令时） |
 | `WakeDelayMs` | 1500 | 唤醒后等多久再重发，200 到 10000 毫秒 |
@@ -157,7 +228,7 @@ sysctl debug.clevoctl_cmd
 ## 还没做的
 
 - 开机自动恢复上次的设置（ClevoService 用 NVRAM 存，下一版再加）。
-- Fn 快捷键（看你测试第 4 项的结果）。你的 DSDT 里，这几个键经 EC 事件 `_Q50` 读 `OEM4`（0x80 换色、0x81 调暗、0x82 调亮、0x9F 开关），但只有 `\_SB.WMI.HKDR` 为 1 时才通知系统；HKDR 要由命令 0x46 打开，这条命令同时会给 EC 发一条指令（`FDAT 5`、`FBUF 1`、`FCMD 0xC4`），推断是告诉 EC"由驱动处理快捷键"。所以要先知道现在不开它时，EC 自己会不会处理这几个键。
+- Fn 快捷键：r2 已做，待测。你的 DSDT 里，这几个键经 EC 事件 `_Q50` 读 `OEM4`（0x80 换色、0x81 调暗、0x82 调亮、0x9F 开关），但只有 `\_SB.WMI.HKDR` 为 1 时才通知系统；HKDR 要由命令 0x46 打开，这条命令同时会给 EC 发一条指令（`FDAT 5`、`FBUF 1`、`FCMD 0xC4`），推断是告诉 EC"由驱动处理快捷键"。所以要先知道现在不开它时，EC 自己会不会处理这几个键。
 - 风扇：固件里有读转速（0x63、0x64、0x6E）和设定转速、恢复自动（0x68、0x69、0x79）的命令，键盘灯稳定后再做。
 
 ## 文件
@@ -167,6 +238,7 @@ sysctl debug.clevoctl_cmd
 | `ClevoCtl.cpp` | kext 源码 |
 | `Info.plist` | kext 的 Info.plist（匹配 `HACK0C1E`） |
 | `clevoctl.yml` | GitHub Actions 编译 |
+| `SSDT-CLVQ.dsl` / `SSDT-CLVQ.aml` | r2：`Fn` 键灯快捷键，368 字节，md5 `aba938a6027badb4a47137a1996f2d71`，要和改名补丁 `_Q50 to XQ50` 一起用 |
 | `SSDT-CLVK.dsl` / `SSDT-CLVK.aml` | ACPI 表，416 字节，md5 `015309f6ed0797cde0c4f1775216852e`（iasl 编译） |
 
 ## 参考

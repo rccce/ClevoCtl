@@ -1,5 +1,5 @@
 /*
- * ClevoCtl.kext r1
+ * ClevoCtl.kext r2
  *
  * Keyboard backlight control for this Clevo laptop (P95x, board family of the P950HR) through the
  * firmware's own WMI methods, the same path Clevo Control Center uses on Windows. Fan control is
@@ -33,19 +33,36 @@
  *    debug.clevoctl (status).
  *  - After a wake (kIOMessageSystemHasPoweredOn, WakeDelayMs later) it sends the last state again
  *    if a command was given since boot and RestoreOnWake is true (the EC may lose it in S3).
- *  - It never sends anything on its own before the first command.
+ *  - It never sends anything on its own before the first command or key press.
+ *
+ * New in r2: the backlight keys. r1 ran on the target on 2026-11-30 (all sysctl commands worked
+ * on a 3-zone RGB keyboard, 0x52 = 0x00600000), but Fn with the keypad /, *, -, + did nothing:
+ * the DSDT's _Q50 forwards them only when \_SB.WMI.HKDR is 1. SSDT-CLVQ (with the ACPI patch
+ * _Q50 to XQ50) now notifies \_SB.CLVK with the key code, and r2 acts on it like Control Center:
+ *    0x9F (Fn *) on/off, 0x81 (Fn -) one step darker, 0x82 (Fn +) one step brighter,
+ *    0x80 (Fn /) next colour of ColorCycle (RGB keyboards).
+ *  The notification only queues the code (at most 16); the firmware calls are made on the work
+ *  loop. Steps come from KeyLevels (RGB, 0..255) or are 1..5 (white keyboards). With the light
+ *  off, darker and brighter are ignored and the colour key does nothing, as in ClevoService.
+ *  Before any command the light is assumed on, at the top level, with no colour known.
+ *  Hotkeys false in Info.plist turns this off. The status shows the key counts and \_SB.CLVK.KQ50
+ *  (how many _Q50 queries reached SSDT-CLVQ, and the last code), to tell "no event from the EC"
+ *  from "event not handled".
  *
  * Results: sysctl debug.clevoctl, or ioreg -rw0 -c ClevoCtl -l -d 1 (Version, Status, Keyboard).
  * Kernel log lines start with "ClevoCtl:" (dmesg; kexts injected by OpenCore may not reach the
  * unified log).
  *
- * r1 has been compiled and linked with MacKernelSDK on another Mac, and SSDT-CLVK has been run in
- * acpiexec together with this machine's DSDT and SSDT-BATT; the kext has not run on the target.
+ * r2 has been compiled and linked with MacKernelSDK on another Mac; SSDT-CLVQ has been run in
+ * acpiexec with this machine's DSDT, SSDT-BATT and SSDT-CLVK (the four codes reach \_SB.CLVK,
+ * other codes go to XQ50). r2 has not run on the target yet.
  */
 
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/acpi/IOACPITypes.h>
+#include <libkern/c++/OSArray.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOMessage.h>
@@ -58,7 +75,7 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 
-#define CCT_VERSION "r1"
+#define CCT_VERSION "r2"
 #define CCT_LOG(fmt, ...) IOLog("ClevoCtl: " fmt "\n", ##__VA_ARGS__)
 
 namespace {
@@ -89,6 +106,17 @@ const ModeName kModes[] = {
 };
 
 enum KeyboardType { kTypeUnknown = 0, kTypeWhite, kTypeRGB };
+
+constexpr UInt32 kKeyColor = 0x80;           // Fn /
+constexpr UInt32 kKeyDown = 0x81;            // Fn -
+constexpr UInt32 kKeyUp = 0x82;              // Fn +
+constexpr UInt32 kKeyToggle = 0x9F;          // Fn *
+constexpr unsigned kQueueSize = 16;
+constexpr unsigned kMaxLevels = 8;
+constexpr unsigned kMaxCycle = 12;
+const UInt32 kDefaultLevels[] = {32, 64, 128, 192, 255};
+const char *const kDefaultCycle[] = {"ffffff", "ff0000", "00ff00", "0000ff", "ffff00",
+                                     "00ffff", "ff00ff", "ff0000 00ff00 0000ff"};
 
 const char *typeName(KeyboardType t)
 {
@@ -166,6 +194,7 @@ public:
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
     void free() APPLE_KEXT_OVERRIDE;
+    IOReturn message(UInt32 type, IOService *provider, void *argument) APPLE_KEXT_OVERRIDE;
 
     // Called by the sysctl handlers (any thread).
     void runCommand(const char *text, char *answer, size_t size);
@@ -176,6 +205,11 @@ private:
     IOLock *lock {nullptr};
     IOWorkLoop *workLoop {nullptr};
     IOTimerEventSource *wakeTimer {nullptr};
+    IOTimerEventSource *keyTimer {nullptr};
+    IOSimpleLock *queueLock {nullptr};
+    UInt8 queue[kQueueSize] {};
+    unsigned queueHead {0}, queueCount {0};
+    UInt32 queueDropped {0};
     IONotifier *powerNotifier {nullptr};
     bool sysctlRegistered {false};
 
@@ -183,6 +217,15 @@ private:
     bool restoreOnWake {true};
     UInt32 wakeDelayMS {1500};
     KeyboardType configuredType {kTypeUnknown};   // from KeyboardType; unknown = auto
+    bool hotkeys {true};
+    UInt32 keyLevels[kMaxLevels] {};
+    unsigned keyLevelCount {0};
+    UInt32 cycle[kMaxCycle][3] {};
+    unsigned cycleCount {0};
+    unsigned cycleIndex {0};
+    bool cycleUsed {false};
+    UInt32 keyCount[4] {};               // colour, down, up, toggle
+    UInt32 keyOther {0};
 
     // Found at start
     UInt32 caps {0};
@@ -213,7 +256,10 @@ private:
     bool applyState(char *answer, size_t size);
     void publishStatus();
     void releaseResources();
+    void handleKey(UInt32 code);
+    bool sendColors(const UInt32 c[3], char *answer, size_t size);
 
+    static void keyTimerFired(OSObject *owner, IOTimerEventSource *sender);
     static void wakeTimerFired(OSObject *owner, IOTimerEventSource *sender);
     static IOReturn powerMessage(void *target, void *refCon, UInt32 messageType,
                                  IOService *provider, void *messageArgument, vm_size_t argSize);
@@ -229,7 +275,7 @@ static char gCmdAnswer[256] = "no command yet";
 static int statusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
-    char buf[640];
+    char buf[800];
     ClevoCtl *self = gInstance;
     if (self == nullptr)
         strlcpy(buf, "ClevoCtl stopped", sizeof(buf));
@@ -279,7 +325,12 @@ bool ClevoCtl::start(IOService *provider)
     workLoop = IOWorkLoop::workLoop();
     if (workLoop != nullptr)
         wakeTimer = IOTimerEventSource::timerEventSource(this, &ClevoCtl::wakeTimerFired);
-    if (lock == nullptr || wakeTimer == nullptr || workLoop->addEventSource(wakeTimer) != kIOReturnSuccess) {
+    if (workLoop != nullptr)
+        keyTimer = IOTimerEventSource::timerEventSource(this, &ClevoCtl::keyTimerFired);
+    queueLock = IOSimpleLockAlloc();
+    if (lock == nullptr || queueLock == nullptr || wakeTimer == nullptr || keyTimer == nullptr ||
+        workLoop->addEventSource(wakeTimer) != kIOReturnSuccess ||
+        workLoop->addEventSource(keyTimer) != kIOReturnSuccess) {
         CCT_LOG("could not create the lock or the work loop");
         releaseResources();
         IOService::stop(provider);
@@ -300,7 +351,7 @@ bool ClevoCtl::start(IOService *provider)
     setProperty("Version", CCT_VERSION);
     publishStatus();
     registerService();
-    char buf[640];
+    char buf[800];
     statusText(buf, sizeof(buf));
     CCT_LOG("%s", buf);
     return true;
@@ -319,6 +370,10 @@ void ClevoCtl::free()
         IOLockFree(lock);
         lock = nullptr;
     }
+    if (queueLock != nullptr) {
+        IOSimpleLockFree(queueLock);
+        queueLock = nullptr;
+    }
     IOService::free();
 }
 
@@ -334,6 +389,13 @@ void ClevoCtl::releaseResources()
     if (powerNotifier != nullptr) {
         powerNotifier->remove();
         powerNotifier = nullptr;
+    }
+    if (keyTimer != nullptr) {
+        keyTimer->cancelTimeout();
+        if (workLoop != nullptr)
+            workLoop->removeEventSource(keyTimer);
+        keyTimer->release();
+        keyTimer = nullptr;
     }
     if (wakeTimer != nullptr) {
         wakeTimer->cancelTimeout();
@@ -357,6 +419,46 @@ void ClevoCtl::readOptions()
     if (number != nullptr) {
         UInt32 v = number->unsigned32BitValue();
         wakeDelayMS = v < 200 ? 200 : (v > 10000 ? 10000 : v);
+    }
+    flag = OSDynamicCast(OSBoolean, getProperty("Hotkeys"));
+    if (flag != nullptr)
+        hotkeys = flag->isTrue();
+    keyLevelCount = 0;
+    OSArray *levels = OSDynamicCast(OSArray, getProperty("KeyLevels"));
+    for (unsigned i = 0; levels != nullptr && i < levels->getCount() && keyLevelCount < kMaxLevels; i++) {
+        OSNumber *l = OSDynamicCast(OSNumber, levels->getObject(i));
+        UInt32 v = l != nullptr ? l->unsigned32BitValue() : 0;
+        if (v >= 1 && v <= 255 && (keyLevelCount == 0 || v > keyLevels[keyLevelCount - 1]))
+            keyLevels[keyLevelCount++] = v;          // rising, 1..255
+    }
+    if (keyLevelCount == 0)
+        for (UInt32 v : kDefaultLevels)
+            keyLevels[keyLevelCount++] = v;
+    cycleCount = 0;
+    OSArray *colorList = OSDynamicCast(OSArray, getProperty("ColorCycle"));
+    unsigned listed = colorList != nullptr ? colorList->getCount() : 0;
+    unsigned total = listed > 0 ? listed : sizeof(kDefaultCycle) / sizeof(kDefaultCycle[0]);
+    for (unsigned i = 0; i < total && cycleCount < kMaxCycle; i++) {
+        char text[40];
+        if (listed > 0) {
+            OSString *str = OSDynamicCast(OSString, colorList->getObject(i));
+            if (str == nullptr)
+                continue;
+            strlcpy(text, str->getCStringNoCopy(), sizeof(text));
+        } else {
+            strlcpy(text, kDefaultCycle[i], sizeof(text));
+        }
+        char *w[3] = {};
+        unsigned n = splitWords(text, w, 3);
+        UInt32 c[3];
+        bool good = n == 1 || n == 3;
+        for (unsigned z = 0; good && z < 3; z++)
+            good = parseHex(w[n == 1 ? 0 : z], &c[z], 6);
+        if (good) {
+            for (unsigned z = 0; z < 3; z++)
+                cycle[cycleCount][z] = c[z];
+            cycleCount++;
+        }
     }
     OSString *kb = OSDynamicCast(OSString, getProperty("KeyboardType"));
     if (kb != nullptr) {
@@ -570,6 +672,13 @@ void ClevoCtl::runCommand(const char *text, char *answer, size_t size)
 
 void ClevoCtl::statusText(char *out, size_t size)
 {
+    // Read-only, outside our lock (a firmware read, like at start).
+    char q50[64];
+    UInt32 kq = 0;
+    if (acpi != nullptr && acpi->evaluateInteger("KQ50", &kq) == kIOReturnSuccess)
+        snprintf(q50, sizeof(q50), "_Q50 seen %u times, last code 0x%02x", kq >> 8, kq & 0xFF);
+    else
+        strlcpy(q50, "SSDT-CLVQ not loaded", sizeof(q50));
     IOLockLock(lock);
     char state[200];
     if (!haveState) {
@@ -591,17 +700,20 @@ void ClevoCtl::statusText(char *out, size_t size)
     snprintf(out, size,
              "ClevoCtl %s | firmware WMBB %s, CMDG %s, GCMD %s | features1 0x%08x features2 0x%08x | "
              "keyboard %s (%s) | state: %s | calls %u, failures %u, wake restores %u (RestoreOnWake %s) | "
+             "keys %s: Fn/ %u, Fn- %u, Fn+ %u, Fn* %u, other %u, dropped %u; %s | "
              "last: %s -> %s",
              CCT_VERSION, (caps & 1) ? "yes" : "no", (caps & 2) ? "yes" : "no", (caps & 4) ? "yes" : "no",
              features1, features2, typeName(type), typeFromConfig ? "from Info.plist" : "from 0x52",
              state, calls, failures, wakeRestores, restoreOnWake ? "yes" : "no",
+             hotkeys ? "on" : "off (Hotkeys false)", keyCount[0], keyCount[1], keyCount[2], keyCount[3],
+             keyOther, queueDropped, q50,
              lastCommand[0] ? lastCommand : "-", lastAnswer[0] ? lastAnswer : "-");
     IOLockUnlock(lock);
 }
 
 void ClevoCtl::publishStatus()
 {
-    char buf[640];
+    char buf[800];
     statusText(buf, sizeof(buf));
     setProperty("Status", buf);
     setProperty("Keyboard", typeName(type));
@@ -638,4 +750,143 @@ void ClevoCtl::wakeTimerFired(OSObject *owner, IOTimerEventSource *sender)
     if (self->haveState)
         CCT_LOG("wake restore %s%s%s", done ? "done" : "failed", answer[0] ? ": " : "", answer);
     self->publishStatus();
+}
+
+// ---- backlight keys (r2) ----
+
+// ACPI notification thread: only queue the code and wake the work loop.
+IOReturn ClevoCtl::message(UInt32 msgType, IOService *provider, void *argument)
+{
+    if (msgType == kIOACPIMessageDeviceNotification && argument != nullptr && queueLock != nullptr) {
+        UInt32 code = *static_cast<UInt32 *>(argument);
+        IOSimpleLockLock(queueLock);
+        if (queueCount < kQueueSize) {
+            queue[(queueHead + queueCount) % kQueueSize] = static_cast<UInt8>(code);
+            queueCount++;
+        } else {
+            queueDropped++;
+        }
+        IOSimpleLockUnlock(queueLock);
+        IOTimerEventSource *t = keyTimer;
+        if (t != nullptr)
+            t->setTimeoutMS(1);
+        return kIOReturnSuccess;
+    }
+    return IOService::message(msgType, provider, argument);
+}
+
+void ClevoCtl::keyTimerFired(OSObject *owner, IOTimerEventSource *sender)
+{
+    (void)sender;
+    ClevoCtl *self = OSDynamicCast(ClevoCtl, owner);
+    if (self == nullptr)
+        return;
+    for (;;) {
+        UInt32 code = 0;
+        bool have = false;
+        IOSimpleLockLock(self->queueLock);
+        if (self->queueCount > 0) {
+            code = self->queue[self->queueHead];
+            self->queueHead = (self->queueHead + 1) % kQueueSize;
+            self->queueCount--;
+            have = true;
+        }
+        IOSimpleLockUnlock(self->queueLock);
+        if (!have)
+            break;
+        self->handleKey(code);
+    }
+    self->publishStatus();
+}
+
+// Under lock.
+bool ClevoCtl::sendColors(const UInt32 c[3], char *answer, size_t size)
+{
+    if (!sendSet(kCmdRGB, kRGBStatic, answer, size))
+        return false;
+    for (unsigned z = 0; z < 3; z++)
+        if (!sendSet(kCmdRGB, kRGBZone[z] | toFirmwareColor(c[z]), answer, size))
+            return false;
+    return true;
+}
+
+// Work loop.
+void ClevoCtl::handleKey(UInt32 code)
+{
+    IOLockLock(lock);
+    char answer[160];
+    answer[0] = '\0';
+    const char *what = nullptr;
+    bool ok = false;
+    bool rgb = type == kTypeRGB;
+    bool white = type == kTypeWhite;
+    UInt32 top = white ? kWhiteMax : keyLevels[keyLevelCount - 1];
+    UInt32 cur = levelSet ? level : top;
+    switch (code) {
+    case kKeyToggle: keyCount[3]++; break;
+    case kKeyDown: keyCount[1]++; break;
+    case kKeyUp: keyCount[2]++; break;
+    case kKeyColor: keyCount[0]++; break;
+    default: keyOther++; break;
+    }
+    if (!hotkeys || !(caps & 0x1) || (!rgb && !white)) {
+        what = "ignored (Hotkeys off, no WMBB or keyboard type unknown)";
+    } else if (code == kKeyToggle) {
+        bool on = !stateOn;
+        ok = white ? sendSet(kCmdWhite, on ? (cur != 0 ? cur : kWhiteMax) : 0, answer, sizeof(answer))
+                   : sendSet(kCmdRGB, on ? kRGBOn : kRGBOff, answer, sizeof(answer));
+        if (ok)
+            stateOn = on;
+        what = on ? "on" : "off";
+    } else if ((code == kKeyDown || code == kKeyUp) && !stateOn) {
+        what = "ignored, the light is off";
+    } else if (code == kKeyDown || code == kKeyUp) {
+        UInt32 next = cur;
+        if (white) {
+            next = code == kKeyUp ? (cur < kWhiteMax ? cur + 1 : kWhiteMax) : (cur > 1 ? cur - 1 : 1);
+        } else if (code == kKeyUp) {
+            next = top;
+            for (unsigned i = 0; i < keyLevelCount; i++)
+                if (keyLevels[i] > cur) { next = keyLevels[i]; break; }
+        } else {
+            next = keyLevels[0];
+            for (unsigned i = keyLevelCount; i-- > 0;)
+                if (keyLevels[i] < cur) { next = keyLevels[i]; break; }
+        }
+        ok = white ? sendSet(kCmdWhite, next, answer, sizeof(answer)) : sendSet(kCmdRGB, kRGBBrightness | next, answer, sizeof(answer));
+        if (ok) {
+            level = next;
+            levelSet = true;
+        }
+        snprintf(answer + strlen(answer), sizeof(answer) - strlen(answer), "%slevel %u", answer[0] ? ", " : "", next);
+        what = code == kKeyUp ? "brighter" : "darker";
+    } else if (code == kKeyColor && white) {
+        what = "ignored, white-only keyboard";
+    } else if (code == kKeyColor && !stateOn) {
+        what = "ignored, the light is off";
+    } else if (code == kKeyColor && cycleCount > 0) {
+        cycleIndex = cycleUsed ? (cycleIndex + 1) % cycleCount : 0;
+        cycleUsed = true;
+        ok = sendColors(cycle[cycleIndex], answer, sizeof(answer));
+        if (ok) {
+            for (unsigned z = 0; z < 3; z++)
+                colors[z] = cycle[cycleIndex][z];
+            colorsSet = true;
+            modeSet = true;
+            modeArg = kRGBStatic;
+        }
+        snprintf(answer + strlen(answer), sizeof(answer) - strlen(answer), "%scolour %u of %u", answer[0] ? ", " : "",
+                 cycleIndex + 1, cycleCount);
+        what = "colour";
+    } else {
+        what = "ignored, not a backlight key";
+    }
+    if (ok)
+        haveState = true;
+    char line[200];
+    snprintf(line, sizeof(line), "key 0x%02x: %s%s%s", code, what, answer[0] ? ": " : "", answer);
+    strlcpy(lastCommand, "(key)", sizeof(lastCommand));
+    strlcpy(lastAnswer, line, sizeof(lastAnswer));
+    IOLockUnlock(lock);
+    CCT_LOG("%s", line);
 }
