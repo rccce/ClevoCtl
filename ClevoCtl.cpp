@@ -1,0 +1,633 @@
+/*
+ * ClevoCtl.kext r1
+ *
+ * Keyboard backlight control for this Clevo laptop (P95x, board family of the P950HR) through the
+ * firmware's own WMI methods, the same path Clevo Control Center uses on Windows. Fan control is
+ * planned for a later revision. Hackintosh report section 8.16 (problem 14).
+ *
+ * Based on what ClevoControl (github.com/datasone/ClevoControl, 2017) and ClevoService
+ * (github.com/FreeJHack/ClevoService, 2019, BSD 3-Clause) found, checked against the Linux driver
+ * tuxedo-drivers (clevo_leds.h, clevo_interfaces.h) and a P950HR DSDT:
+ *  - Command 0x67 (argument 32 bits, the top nibble selects the function):
+ *      0xE007F001 on, 0xE0003001 off (both tested by all three projects);
+ *      0xF0bbrrgg, 0xF1.., 0xF2.. colour of the left, centre, right zone (blue, red, green bytes);
+ *      0xF40000LL brightness 0..255;
+ *      0x10000000 static colour; 0x1002A000 breathe, 0x33010000 cycle, 0x80000000 dance,
+ *      0xA0000000 flash, 0x70000000 random colour, 0x90000000 tempo, 0xB0000000 wave (datasone).
+ *  - Command 0x27: brightness of a white-only keyboard, 0..5 on Intel 7th gen and older
+ *    (tuxedo-drivers: devices <= 7th gen have 5 levels plus off).
+ *  - Command 0x52 (get): bit 0x40000000 white-only keyboard, bit 0x00400000 3-zone RGB keyboard.
+ * The calls go through SSDT-CLVK (device \_SB.CLVK, _CID "HACK0C1E"): KCAP says which firmware
+ * methods exist, KSET passes only 0x67 and 0x27 to \_SB.WMI.WMBB, KGET only 0x52, 0x7A and 0x3D.
+ *
+ * What r1 does:
+ *  - At start it only reads: KCAP, 0x52 and 0x7A. It decides the keyboard type from 0x52 (or from
+ *    KeyboardType in Info.plist) and changes nothing on the keyboard.
+ *  - Commands come from root through sysctl, for example
+ *      sudo sysctl debug.clevoctl_cmd="color 00ff00"
+ *    on | off | level N | color RRGGBB [RRGGBB RRGGBB] | mode NAME | raw 67|27 HEX | refresh.
+ *    Each command sends at most 5 firmware calls; the answer is in debug.clevoctl_cmd and
+ *    debug.clevoctl (status).
+ *  - After a wake (kIOMessageSystemHasPoweredOn, WakeDelayMs later) it sends the last state again
+ *    if a command was given since boot and RestoreOnWake is true (the EC may lose it in S3).
+ *  - It never sends anything on its own before the first command.
+ *
+ * Results: sysctl debug.clevoctl, or ioreg -rw0 -c ClevoCtl -l -d 1 (Version, Status, Keyboard).
+ * Kernel log lines start with "ClevoCtl:" (dmesg; kexts injected by OpenCore may not reach the
+ * unified log).
+ *
+ * r1 has been compiled and linked with MacKernelSDK on another Mac; it has not run on the target.
+ */
+
+#include <IOKit/IOService.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/libkern.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
+
+#define CCT_VERSION "r1"
+#define CCT_LOG(fmt, ...) IOLog("ClevoCtl: " fmt "\n", ##__VA_ARGS__)
+
+namespace {
+
+constexpr UInt32 kCmdRGB = 0x67;
+constexpr UInt32 kCmdWhite = 0x27;
+constexpr UInt32 kGetFeatures1 = 0x52;
+constexpr UInt32 kGetFeatures2 = 0x7A;
+constexpr UInt32 kGetWhiteLevel = 0x3D;
+constexpr UInt32 kFeatWhiteOnly = 0x40000000;
+constexpr UInt32 kFeat3ZoneRGB = 0x00400000;
+constexpr UInt32 kRGBOn = 0xE007F001;
+constexpr UInt32 kRGBOff = 0xE0003001;
+constexpr UInt32 kRGBZone[3] = {0xF0000000, 0xF1000000, 0xF2000000};
+constexpr UInt32 kRGBBrightness = 0xF4000000;
+constexpr UInt32 kRGBStatic = 0x10000000;
+constexpr UInt32 kWhiteMax = 5;
+constexpr UInt32 kAnswerNone = 0xFFFFFFFF;
+
+struct ModeName {
+    const char *name;
+    UInt32 arg;
+};
+const ModeName kModes[] = {
+    {"static", 0x10000000}, {"breathe", 0x1002A000}, {"cycle", 0x33010000}, {"dance", 0x80000000},
+    {"flash", 0xA0000000},  {"random", 0x70000000},  {"tempo", 0x90000000}, {"wave", 0xB0000000},
+};
+
+enum KeyboardType { kTypeUnknown = 0, kTypeWhite, kTypeRGB };
+
+const char *typeName(KeyboardType t)
+{
+    return t == kTypeWhite ? "white" : (t == kTypeRGB ? "rgb-3zone" : "unknown");
+}
+
+bool parseHex(const char *s, UInt32 *out, unsigned maxDigits)
+{
+    if (s == nullptr || *s == '\0')
+        return false;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+        s += 2;
+    UInt32 v = 0;
+    unsigned n = 0;
+    for (; *s != '\0'; s++, n++) {
+        char c = *s;
+        UInt32 d;
+        if (c >= '0' && c <= '9') d = static_cast<UInt32>(c - '0');
+        else if (c >= 'a' && c <= 'f') d = static_cast<UInt32>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = static_cast<UInt32>(c - 'A' + 10);
+        else return false;
+        if (n >= maxDigits)
+            return false;
+        v = (v << 4) | d;
+    }
+    if (n == 0)
+        return false;
+    *out = v;
+    return true;
+}
+
+bool parseDec(const char *s, UInt32 *out)
+{
+    if (s == nullptr || *s == '\0')
+        return false;
+    UInt32 v = 0;
+    for (unsigned n = 0; *s != '\0'; s++, n++) {
+        if (*s < '0' || *s > '9' || n >= 4)
+            return false;
+        v = v * 10 + static_cast<UInt32>(*s - '0');
+    }
+    *out = v;
+    return true;
+}
+
+// Splits in place on spaces; returns the number of words (at most max).
+unsigned splitWords(char *s, char *words[], unsigned max)
+{
+    unsigned n = 0;
+    while (*s != '\0' && n < max) {
+        while (*s == ' ' || *s == '\t' || *s == '\n')
+            *s++ = '\0';
+        if (*s == '\0')
+            break;
+        words[n++] = s;
+        while (*s != '\0' && *s != ' ' && *s != '\t' && *s != '\n')
+            s++;
+    }
+    return n;
+}
+
+// 0xRRGGBB to the firmware's byte order: blue, red, green.
+UInt32 toFirmwareColor(UInt32 rgb)
+{
+    UInt32 r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+    return (b << 16) | (r << 8) | g;
+}
+
+}  // namespace
+
+class ClevoCtl : public IOService {
+    OSDeclareDefaultStructors(ClevoCtl);
+
+public:
+    bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+    void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+    void free() APPLE_KEXT_OVERRIDE;
+
+    // Called by the sysctl handlers (any thread).
+    void runCommand(const char *text, char *answer, size_t size);
+    void statusText(char *out, size_t size);
+
+private:
+    IOACPIPlatformDevice *acpi {nullptr};
+    IOLock *lock {nullptr};
+    IOWorkLoop *workLoop {nullptr};
+    IOTimerEventSource *wakeTimer {nullptr};
+    IONotifier *powerNotifier {nullptr};
+    bool sysctlRegistered {false};
+
+    // Options (Info.plist)
+    bool restoreOnWake {true};
+    UInt32 wakeDelayMS {1500};
+    KeyboardType configuredType {kTypeUnknown};   // from KeyboardType; unknown = auto
+
+    // Found at start
+    UInt32 caps {0};
+    UInt32 features1 {kAnswerNone};
+    UInt32 features2 {kAnswerNone};
+    KeyboardType type {kTypeUnknown};
+    bool typeFromConfig {false};
+
+    // Last state set by a command (all under lock)
+    bool haveState {false};
+    bool stateOn {true};
+    bool levelSet {false};
+    UInt32 level {0};
+    bool colorsSet {false};
+    UInt32 colors[3] {};               // 0xRRGGBB
+    bool modeSet {false};
+    UInt32 modeArg {kRGBStatic};
+    UInt32 calls {0};
+    UInt32 failures {0};
+    UInt32 wakeRestores {0};
+    char lastCommand[96] {};
+    char lastAnswer[160] {};
+
+    void readOptions();
+    void probe();
+    IOReturn acpiCall(const char *method, UInt32 cmd, UInt32 arg, UInt32 *answer);
+    bool sendSet(UInt32 cmd, UInt32 arg, char *answer, size_t size);
+    bool applyState(char *answer, size_t size);
+    void publishStatus();
+    void releaseResources();
+
+    static void wakeTimerFired(OSObject *owner, IOTimerEventSource *sender);
+    static IOReturn powerMessage(void *target, void *refCon, UInt32 messageType,
+                                 IOService *provider, void *messageArgument, vm_size_t argSize);
+};
+
+OSDefineMetaClassAndStructors(ClevoCtl, IOService);
+
+// ---- sysctl: debug.clevoctl (status, read-only) and debug.clevoctl_cmd (root writes a command) ----
+
+static ClevoCtl *gInstance = nullptr;
+static char gCmdAnswer[256] = "no command yet";
+
+static int statusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp; (void)arg1; (void)arg2;
+    char buf[640];
+    ClevoCtl *self = gInstance;
+    if (self == nullptr)
+        strlcpy(buf, "ClevoCtl stopped", sizeof(buf));
+    else
+        self->statusText(buf, sizeof(buf));
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+
+static int commandHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr != USER_ADDR_NULL) {
+        char text[96];
+        size_t len = req->newlen;
+        if (len >= sizeof(text))
+            return EINVAL;
+        int err = SYSCTL_IN(req, text, len);
+        if (err != 0)
+            return err;
+        text[len] = '\0';
+        ClevoCtl *self = gInstance;
+        if (self == nullptr)
+            strlcpy(gCmdAnswer, "ClevoCtl stopped", sizeof(gCmdAnswer));
+        else
+            self->runCommand(text, gCmdAnswer, sizeof(gCmdAnswer));
+    }
+    return SYSCTL_OUT(req, gCmdAnswer, strlen(gCmdAnswer) + 1);
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, clevoctl, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            statusHandler, "A", "ClevoCtl status");
+SYSCTL_PROC(_debug, OID_AUTO, clevoctl_cmd, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            commandHandler, "A", "ClevoCtl command (root)");
+
+// ---- life cycle ----
+
+bool ClevoCtl::start(IOService *provider)
+{
+    if (gInstance != nullptr) {
+        CCT_LOG("another instance is running, not starting");
+        return false;
+    }
+    acpi = OSDynamicCast(IOACPIPlatformDevice, provider);
+    if (acpi == nullptr || !IOService::start(provider))
+        return false;
+    lock = IOLockAlloc();
+    workLoop = IOWorkLoop::workLoop();
+    if (workLoop != nullptr)
+        wakeTimer = IOTimerEventSource::timerEventSource(this, &ClevoCtl::wakeTimerFired);
+    if (lock == nullptr || wakeTimer == nullptr || workLoop->addEventSource(wakeTimer) != kIOReturnSuccess) {
+        CCT_LOG("could not create the lock or the work loop");
+        releaseResources();
+        IOService::stop(provider);
+        return false;
+    }
+    readOptions();
+    probe();
+
+    powerNotifier = registerPrioritySleepWakeInterest(&ClevoCtl::powerMessage, this, nullptr);
+    if (powerNotifier == nullptr)
+        CCT_LOG("could not register for wake messages; no restore after a wake");
+
+    gInstance = this;
+    sysctl_register_oid(&sysctl__debug_clevoctl);
+    sysctl_register_oid(&sysctl__debug_clevoctl_cmd);
+    sysctlRegistered = true;
+
+    setProperty("Version", CCT_VERSION);
+    publishStatus();
+    registerService();
+    char buf[640];
+    statusText(buf, sizeof(buf));
+    CCT_LOG("%s", buf);
+    return true;
+}
+
+void ClevoCtl::stop(IOService *provider)
+{
+    releaseResources();
+    IOService::stop(provider);
+}
+
+void ClevoCtl::free()
+{
+    releaseResources();
+    if (lock != nullptr) {
+        IOLockFree(lock);
+        lock = nullptr;
+    }
+    IOService::free();
+}
+
+void ClevoCtl::releaseResources()
+{
+    if (sysctlRegistered) {
+        sysctl_unregister_oid(&sysctl__debug_clevoctl_cmd);
+        sysctl_unregister_oid(&sysctl__debug_clevoctl);
+        sysctlRegistered = false;
+    }
+    if (gInstance == this)
+        gInstance = nullptr;
+    if (powerNotifier != nullptr) {
+        powerNotifier->remove();
+        powerNotifier = nullptr;
+    }
+    if (wakeTimer != nullptr) {
+        wakeTimer->cancelTimeout();
+        if (workLoop != nullptr)
+            workLoop->removeEventSource(wakeTimer);
+        wakeTimer->release();
+        wakeTimer = nullptr;
+    }
+    if (workLoop != nullptr) {
+        workLoop->release();
+        workLoop = nullptr;
+    }
+}
+
+void ClevoCtl::readOptions()
+{
+    OSBoolean *flag = OSDynamicCast(OSBoolean, getProperty("RestoreOnWake"));
+    if (flag != nullptr)
+        restoreOnWake = flag->isTrue();
+    OSNumber *number = OSDynamicCast(OSNumber, getProperty("WakeDelayMs"));
+    if (number != nullptr) {
+        UInt32 v = number->unsigned32BitValue();
+        wakeDelayMS = v < 200 ? 200 : (v > 10000 ? 10000 : v);
+    }
+    OSString *kb = OSDynamicCast(OSString, getProperty("KeyboardType"));
+    if (kb != nullptr) {
+        if (kb->isEqualTo("white"))
+            configuredType = kTypeWhite;
+        else if (kb->isEqualTo("rgb"))
+            configuredType = kTypeRGB;
+    }
+}
+
+IOReturn ClevoCtl::acpiCall(const char *method, UInt32 cmd, UInt32 arg, UInt32 *answer)
+{
+    OSNumber *p0 = OSNumber::withNumber(cmd, 32);
+    OSNumber *p1 = OSNumber::withNumber(arg, 32);
+    IOReturn ret = kIOReturnNoMemory;
+    UInt32 value = kAnswerNone;
+    if (p0 != nullptr && p1 != nullptr) {
+        OSObject *params[2] = {p0, p1};
+        ret = acpi->evaluateInteger(method, &value, params, 2);
+    }
+    if (p0 != nullptr) p0->release();
+    if (p1 != nullptr) p1->release();
+    if (answer != nullptr)
+        *answer = value;
+    return ret;
+}
+
+// Read-only, at start.
+void ClevoCtl::probe()
+{
+    UInt32 v = 0;
+    if (acpi->evaluateInteger("KCAP", &v) == kIOReturnSuccess)
+        caps = v;
+    else
+        CCT_LOG("SSDT-CLVK method KCAP not found");
+    if (caps & 0x1) {
+        if (acpiCall("KGET", kGetFeatures1, 0, &v) == kIOReturnSuccess)
+            features1 = v;
+        if (acpiCall("KGET", kGetFeatures2, 0, &v) == kIOReturnSuccess)
+            features2 = v;
+    }
+    if (configuredType != kTypeUnknown) {
+        type = configuredType;
+        typeFromConfig = true;
+    } else if (features1 != kAnswerNone && (features1 & kFeat3ZoneRGB)) {
+        type = kTypeRGB;
+    } else if (features1 != kAnswerNone && (features1 & kFeatWhiteOnly)) {
+        type = kTypeWhite;
+    }
+}
+
+// Under lock.
+bool ClevoCtl::sendSet(UInt32 cmd, UInt32 arg, char *answer, size_t size)
+{
+    UInt32 value = kAnswerNone;
+    IOReturn ret = acpiCall("KSET", cmd, arg, &value);
+    calls++;
+    if (ret != kIOReturnSuccess || value != cmd) {
+        failures++;
+        snprintf(answer, size, "error: 0x%02x 0x%08x: ACPI 0x%08x, answer 0x%08x", cmd, arg,
+                 static_cast<UInt32>(ret), value);
+        CCT_LOG("%s", answer);
+        return false;
+    }
+    return true;
+}
+
+// Sends the whole remembered state again (after a wake). Under lock.
+bool ClevoCtl::applyState(char *answer, size_t size)
+{
+    if (type == kTypeWhite) {
+        UInt32 l = stateOn ? (levelSet ? level : kWhiteMax) : 0;
+        return sendSet(kCmdWhite, l, answer, size);
+    }
+    if (type != kTypeRGB)
+        return false;
+    if (stateOn) {
+        if (modeSet && modeArg != kRGBStatic) {
+            if (!sendSet(kCmdRGB, modeArg, answer, size))
+                return false;
+        } else if (colorsSet) {
+            if (!sendSet(kCmdRGB, kRGBStatic, answer, size))
+                return false;
+            for (unsigned z = 0; z < 3; z++)
+                if (!sendSet(kCmdRGB, kRGBZone[z] | toFirmwareColor(colors[z]), answer, size))
+                    return false;
+        }
+        if (levelSet && !sendSet(kCmdRGB, kRGBBrightness | level, answer, size))
+            return false;
+    }
+    return sendSet(kCmdRGB, stateOn ? kRGBOn : kRGBOff, answer, size);
+}
+
+void ClevoCtl::runCommand(const char *text, char *answer, size_t size)
+{
+    char buf[96];
+    strlcpy(buf, text, sizeof(buf));
+    char *w[5] = {};
+    unsigned n = splitWords(buf, w, 5);
+    if (n == 0) {
+        snprintf(answer, size, "usage: on | off | level N | color RRGGBB [RRGGBB RRGGBB] | mode NAME | raw 67|27 HEX | refresh");
+        return;
+    }
+
+    IOLockLock(lock);
+    strlcpy(lastCommand, text, sizeof(lastCommand));
+    bool ok = false;
+    bool rgb = type == kTypeRGB;
+    bool white = type == kTypeWhite;
+    if (!(caps & 0x1)) {
+        snprintf(answer, size, "error: no \\_SB.WMI.WMBB (KCAP 0x%x); nothing sent", caps);
+    } else if (strcmp(w[0], "refresh") == 0 && n == 1) {
+        UInt32 v;
+        if (acpiCall("KGET", kGetFeatures1, 0, &v) == kIOReturnSuccess) features1 = v;
+        if (acpiCall("KGET", kGetFeatures2, 0, &v) == kIOReturnSuccess) features2 = v;
+        UInt32 wl = kAnswerNone;
+        acpiCall("KGET", kGetWhiteLevel, 0, &wl);
+        snprintf(answer, size, "ok: features1 0x%08x features2 0x%08x white-level 0x%08x", features1, features2, wl);
+        ok = true;
+    } else if (strcmp(w[0], "raw") == 0 && n == 3) {
+        UInt32 cmd = 0, arg = 0;
+        if (!parseHex(w[1], &cmd, 2) || (cmd != kCmdRGB && cmd != kCmdWhite) || !parseHex(w[2], &arg, 8)) {
+            snprintf(answer, size, "error: raw takes 67 or 27 and a hex argument of up to 8 digits");
+        } else if (sendSet(cmd, arg, answer, size)) {
+            snprintf(answer, size, "ok: raw 0x%02x 0x%08x (not remembered for wake)", cmd, arg);
+            ok = true;
+        }
+    } else if (!rgb && !white) {
+        snprintf(answer, size, "error: keyboard type unknown (features1 0x%08x); set KeyboardType in Info.plist", features1);
+    } else if ((strcmp(w[0], "on") == 0 || strcmp(w[0], "off") == 0) && n == 1) {
+        bool on = w[0][1] == 'n';
+        if (white) {
+            ok = sendSet(kCmdWhite, on ? (levelSet ? level : kWhiteMax) : 0, answer, size);
+        } else {
+            ok = sendSet(kCmdRGB, on ? kRGBOn : kRGBOff, answer, size);
+        }
+        if (ok) {
+            stateOn = on;
+            snprintf(answer, size, "ok: %s", on ? "on" : "off");
+        }
+    } else if (strcmp(w[0], "level") == 0 && n == 2) {
+        UInt32 l = 0;
+        UInt32 max = white ? kWhiteMax : 255;
+        if (!parseDec(w[1], &l) || l > max) {
+            snprintf(answer, size, "error: level is 0 to %u on this keyboard", max);
+        } else {
+            ok = white ? sendSet(kCmdWhite, l, answer, size) : sendSet(kCmdRGB, kRGBBrightness | l, answer, size);
+            if (ok) {
+                level = l;
+                levelSet = true;
+                if (white)
+                    stateOn = l != 0;
+                snprintf(answer, size, "ok: level %u of %u", l, max);
+            }
+        }
+    } else if (white) {
+        snprintf(answer, size, "error: '%s' needs an RGB keyboard; this one is white-only", w[0]);
+    } else if (strcmp(w[0], "color") == 0 && (n == 2 || n == 4)) {
+        UInt32 c[3];
+        bool good = true;
+        for (unsigned z = 0; z < 3; z++)
+            good = good && parseHex(w[n == 2 ? 1 : 1 + z], &c[z], 6);
+        if (!good) {
+            snprintf(answer, size, "error: colours are RRGGBB in hex, one for all zones or three (left centre right)");
+        } else {
+            ok = sendSet(kCmdRGB, kRGBStatic, answer, size);
+            for (unsigned z = 0; ok && z < 3; z++)
+                ok = sendSet(kCmdRGB, kRGBZone[z] | toFirmwareColor(c[z]), answer, size);
+            if (ok) {
+                for (unsigned z = 0; z < 3; z++)
+                    colors[z] = c[z];
+                colorsSet = true;
+                modeSet = true;
+                modeArg = kRGBStatic;
+                snprintf(answer, size, "ok: colours %06x %06x %06x", c[0], c[1], c[2]);
+            }
+        }
+    } else if (strcmp(w[0], "mode") == 0 && n == 2) {
+        const ModeName *m = nullptr;
+        for (const ModeName &e : kModes)
+            if (strcmp(w[1], e.name) == 0)
+                m = &e;
+        if (m == nullptr) {
+            snprintf(answer, size, "error: modes are static breathe cycle dance flash random tempo wave");
+        } else if (sendSet(kCmdRGB, m->arg, answer, size)) {
+            if (m->arg == kRGBStatic && colorsSet) {
+                ok = true;
+                for (unsigned z = 0; ok && z < 3; z++)
+                    ok = sendSet(kCmdRGB, kRGBZone[z] | toFirmwareColor(colors[z]), answer, size);
+            } else {
+                ok = true;
+            }
+            if (ok) {
+                modeSet = true;
+                modeArg = m->arg;
+                snprintf(answer, size, "ok: mode %s", m->name);
+            }
+        }
+    } else {
+        snprintf(answer, size, "error: unknown command '%s'", text);
+    }
+    if (ok && strcmp(w[0], "raw") != 0 && strcmp(w[0], "refresh") != 0)
+        haveState = true;
+    strlcpy(lastAnswer, answer, sizeof(lastAnswer));
+    IOLockUnlock(lock);
+    publishStatus();
+}
+
+void ClevoCtl::statusText(char *out, size_t size)
+{
+    IOLockLock(lock);
+    char state[200];
+    if (!haveState) {
+        snprintf(state, sizeof(state), "untouched since boot");
+    } else if (type == kTypeWhite) {
+        snprintf(state, sizeof(state), "%s, level %u", stateOn ? "on" : "off", levelSet ? level : kWhiteMax);
+    } else {
+        const char *mode = "not set";
+        for (const ModeName &e : kModes)
+            if (modeSet && e.arg == modeArg)
+                mode = e.name;
+        char lv[16];
+        if (levelSet) snprintf(lv, sizeof(lv), "%u", level); else strlcpy(lv, "not set", sizeof(lv));
+        char cl[40];
+        if (colorsSet) snprintf(cl, sizeof(cl), "%06x %06x %06x", colors[0], colors[1], colors[2]);
+        else strlcpy(cl, "not set", sizeof(cl));
+        snprintf(state, sizeof(state), "%s, mode %s, level %s, colours %s", stateOn ? "on" : "off", mode, lv, cl);
+    }
+    snprintf(out, size,
+             "ClevoCtl %s | firmware WMBB %s, CMDG %s, GCMD %s | features1 0x%08x features2 0x%08x | "
+             "keyboard %s (%s) | state: %s | calls %u, failures %u, wake restores %u (RestoreOnWake %s) | "
+             "last: %s -> %s",
+             CCT_VERSION, (caps & 1) ? "yes" : "no", (caps & 2) ? "yes" : "no", (caps & 4) ? "yes" : "no",
+             features1, features2, typeName(type), typeFromConfig ? "from Info.plist" : "from 0x52",
+             state, calls, failures, wakeRestores, restoreOnWake ? "yes" : "no",
+             lastCommand[0] ? lastCommand : "-", lastAnswer[0] ? lastAnswer : "-");
+    IOLockUnlock(lock);
+}
+
+void ClevoCtl::publishStatus()
+{
+    char buf[640];
+    statusText(buf, sizeof(buf));
+    setProperty("Status", buf);
+    setProperty("Keyboard", typeName(type));
+}
+
+// ---- wake ----
+
+IOReturn ClevoCtl::powerMessage(void *target, void *refCon, UInt32 messageType,
+                                IOService *provider, void *messageArgument, vm_size_t argSize)
+{
+    (void)refCon; (void)provider; (void)messageArgument; (void)argSize;
+    ClevoCtl *self = static_cast<ClevoCtl *>(target);
+    if (self != nullptr && messageType == kIOMessageSystemHasPoweredOn && self->restoreOnWake &&
+        self->wakeTimer != nullptr)
+        self->wakeTimer->setTimeoutMS(self->wakeDelayMS);
+    return kIOReturnSuccess;        // acknowledged at once
+}
+
+void ClevoCtl::wakeTimerFired(OSObject *owner, IOTimerEventSource *sender)
+{
+    (void)sender;
+    ClevoCtl *self = OSDynamicCast(ClevoCtl, owner);
+    if (self == nullptr)
+        return;
+    IOLockLock(self->lock);
+    bool done = false;
+    char answer[160];
+    answer[0] = '\0';
+    if (self->haveState && (self->caps & 1)) {
+        done = self->applyState(answer, sizeof(answer));
+        self->wakeRestores++;
+    }
+    IOLockUnlock(self->lock);
+    if (self->haveState)
+        CCT_LOG("wake restore %s%s%s", done ? "done" : "failed", answer[0] ? ": " : "", answer);
+    self->publishStatus();
+}
