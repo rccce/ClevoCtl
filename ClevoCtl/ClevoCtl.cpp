@@ -1,5 +1,5 @@
 /*
- * ClevoCtl.kext r4
+ * ClevoCtl.kext r5
  *
  * Keyboard backlight control for this Clevo laptop (P95x, board family of the P950HR) through the
  * firmware's own WMI methods, the same path Clevo Control Center uses on Windows. Fan control is
@@ -69,7 +69,15 @@
  * at start the variable is read and, BootDelayMs (default 5000) later, sent to the keyboard with the
  * same calls as after a wake. RestoreOnBoot false turns this off; the command "forget" deletes the
  * variable. The status shows the NVRAM result and the number of boot restores.
- * r4 has been compiled and linked with MacKernelSDK on another Mac; it has not run on the target.
+ * r4 ran on the target on 2026-11-30: saving worked (nvram ClevoCtlState showed the 36 bytes,
+ * check included), but at start "/options" did not exist yet (ClevoCtl starts before the NVRAM
+ * driver publishes it), so nothing was loaded and the light stayed at the EC default. (The rainbow
+ * shown before macOS loads is the firmware's own boot effect, not a kept state.)
+ *
+ * New in r5: the saved state is loaded once /options exists: tried at start, then every
+ * second for up to 120 s; BootDelayMs after loading it is sent to the keyboard. If a command or a
+ * key changes the light before that, the saved state is not applied (the newer change wins).
+ * r5 has been compiled and linked with MacKernelSDK on another Mac; it has not run on the target.
  */
 
 #include <IOKit/IOService.h>
@@ -91,7 +99,7 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 
-#define CCT_VERSION "r4"
+#define CCT_VERSION "r5"
 #define CCT_LOG(fmt, ...) IOLog("ClevoCtl: " fmt "\n", ##__VA_ARGS__)
 
 namespace {
@@ -264,6 +272,8 @@ private:
     SavedState lastSaved {};
     bool lastSavedValid {false};
     UInt32 bootRestores {0};
+    bool bootApplyPending {false};       // bootTimer: false = still looking for /options
+    unsigned nvTries {0};
     UInt32 nvWrites {0};
     char nvStatus[64] {"not read"};
     KeyboardType configuredType {kTypeUnknown};   // from KeyboardType; unknown = auto
@@ -313,7 +323,7 @@ private:
     static void keyTimerFired(OSObject *owner, IOTimerEventSource *sender);
     static void saveTimerFired(OSObject *owner, IOTimerEventSource *sender);
     static void bootTimerFired(OSObject *owner, IOTimerEventSource *sender);
-    void loadSaved();
+    bool loadSaved();                    // false: /options not there yet
     void scheduleSave();
     void fillSaved(SavedState &st);
     static void wakeTimerFired(OSObject *owner, IOTimerEventSource *sender);
@@ -400,7 +410,6 @@ bool ClevoCtl::start(IOService *provider)
     }
     readOptions();
     probe();
-    loadSaved();
 
     powerNotifier = registerPrioritySleepWakeInterest(&ClevoCtl::powerMessage, this, nullptr);
     if (powerNotifier == nullptr)
@@ -412,6 +421,10 @@ bool ClevoCtl::start(IOService *provider)
     sysctlRegistered = true;
 
     setProperty("Version", CCT_VERSION);
+    if (restoreOnBoot && bootTimer != nullptr)
+        bootTimer->setTimeoutMS(1);          // first attempt to load the saved state
+    else
+        strlcpy(nvStatus, "not read (RestoreOnBoot false)", sizeof(nvStatus));
     publishStatus();
     registerService();
     char buf[960];
@@ -1046,17 +1059,23 @@ void ClevoCtl::fillSaved(SavedState &st)
 // Under lock.
 void ClevoCtl::scheduleSave()
 {
+    if (bootApplyPending) {
+        bootApplyPending = false;            // a newer change wins over the saved state
+        if (bootTimer != nullptr)
+            bootTimer->cancelTimeout();
+        strlcpy(nvStatus, "loaded, not applied (changed since boot)", sizeof(nvStatus));
+    }
     if (restoreOnBoot && saveTimer != nullptr)
         saveTimer->setTimeoutMS(kSaveDelayMS);   // the last change in 3 s wins (key repeat)
 }
 
-// At start, before the sysctls exist: no lock needed yet.
-void ClevoCtl::loadSaved()
+// Work loop (bootTimer), under lock. Returns false while /options does not exist yet.
+bool ClevoCtl::loadSaved()
 {
     IORegistryEntry *nv = IORegistryEntry::fromPath("/options", gIODTPlane);
     if (nv == nullptr) {
-        strlcpy(nvStatus, "no /options (no NVRAM)", sizeof(nvStatus));
-        return;
+        snprintf(nvStatus, sizeof(nvStatus), "waiting for /options (%u s)", nvTries);
+        return false;
     }
     OSObject *obj = nv->copyProperty(kNVKey);
     nv->release();
@@ -1070,6 +1089,10 @@ void ClevoCtl::loadSaved()
         bcopy(data->getBytesNoCopy(), &st, sizeof(st));
         if (st.magic != kNVMagic || st.check != stateCheck(st) || st.type != static_cast<UInt8>(type)) {
             strlcpy(nvStatus, "ignored, not valid for this keyboard", sizeof(nvStatus));
+        } else if (haveState) {
+            strlcpy(nvStatus, "loaded, not applied (changed since boot)", sizeof(nvStatus));
+            lastSaved = st;
+            lastSavedValid = true;
         } else {
             stateOn = st.on != 0;
             levelSet = st.levelSet != 0;
@@ -1084,13 +1107,13 @@ void ClevoCtl::loadSaved()
             haveState = true;
             lastSaved = st;
             lastSavedValid = true;
-            strlcpy(nvStatus, restoreOnBoot ? "loaded" : "loaded, not applied (RestoreOnBoot false)", sizeof(nvStatus));
-            if (restoreOnBoot && (caps & 1) && bootTimer != nullptr)
-                bootTimer->setTimeoutMS(bootDelayMS);
+            strlcpy(nvStatus, "loaded, restore pending", sizeof(nvStatus));
+            bootApplyPending = (caps & 1) != 0;
         }
     }
     if (obj != nullptr)
         obj->release();
+    return true;
 }
 
 void ClevoCtl::saveTimerFired(OSObject *owner, IOTimerEventSource *sender)
@@ -1130,11 +1153,28 @@ void ClevoCtl::saveTimerFired(OSObject *owner, IOTimerEventSource *sender)
 
 void ClevoCtl::bootTimerFired(OSObject *owner, IOTimerEventSource *sender)
 {
-    (void)sender;
     ClevoCtl *self = OSDynamicCast(ClevoCtl, owner);
     if (self == nullptr)
         return;
     IOLockLock(self->lock);
+    if (!self->bootApplyPending) {
+        // Phase 1: wait for the NVRAM driver (it publishes /options after ClevoCtl starts).
+        self->nvTries++;
+        bool found = self->loadSaved();
+        bool again = !found && self->nvTries < 120;
+        if (!found && !again)
+            strlcpy(self->nvStatus, "no /options after 120 s (no NVRAM)", sizeof(self->nvStatus));
+        UInt32 next = again ? 1000 : (self->bootApplyPending ? self->bootDelayMS : 0);
+        IOLockUnlock(self->lock);
+        if (next != 0)
+            sender->setTimeoutMS(next);
+        if (found)
+            CCT_LOG("NVRAM after %u s: %s", self->nvTries - 1, self->nvStatus);
+        self->publishStatus();
+        return;
+    }
+    // Phase 2: send the loaded state, unless something changed it meanwhile.
+    self->bootApplyPending = false;
     char answer[160];
     answer[0] = '\0';
     bool done = self->haveState && (self->caps & 1) && self->applyState(answer, sizeof(answer));
