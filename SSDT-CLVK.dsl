@@ -1,7 +1,19 @@
 /*
- * SSDT-CLVK r2: a small ACPI device that ClevoCtl.kext attaches to, so that the kext can call
+ * SSDT-CLVK r3: a small ACPI device that ClevoCtl.kext attaches to, so that the kext can call
  * the Clevo WMI methods of this laptop (keyboard backlight; fan readings since r2). Report
  * section 8.16 (problem 14).
+ *
+ * New in r3 (ClevoCtl r7), CPU fan control on battery:
+ *  - KSET also passes the fan "set" commands 0x68 and 0x69 to WMBB (SCMD, the firmware's own code):
+ *      0x68: one duty byte per fan, bits 0-7 fan 1 (CPU) .. bits 24-31 fan 4; SCMD writes each to the
+ *            EC with FDAT = fan number, FBUF = duty, FCMD = 0xC1, and returns 0x68.
+ *            Refused here (0xFFFFFFFE) when the fan 1 byte is below 0x40 (25 %), so a wrong
+ *            argument cannot stop the CPU fan. The EC's own lowest duty seen on this machine is 0x47.
+ *      0x69: back to automatic, bit 0 fan 1 .. bit 3 fan 4 (FDAT = 0xFF, FBUF = fan, FCMD = 0xC1);
+ *            returns 0x69.
+ *    0x79 (fan mode and other options) still does not pass.
+ *  - KPWR returns the EC's AC bit (ADP, bit 0 of EC RAM 0x10, the value _PSR reports), read from
+ *    memory without calling _PSR (which would run ADJP).
  *
  * New in r2 (ClevoCtl r6), read-only fan readings:
  *  - KGET also passes the fan "get" commands 0x63, 0x64, 0x6E, 0x6F, 0x70, 0x71 to CMDG.
@@ -37,14 +49,14 @@
  *  keyboard, chosen by EC RINF bit 4), 0x7A more features, 0x3D the white keyboard brightness.
  *
  * Only the commands listed in KSET and KGET pass (r1: KSET 0x67 0x27, KGET 0x52 0x7A 0x3D;
- * r2 adds the six fan reads to KGET); everything else returns 0xFFFFFFFE without
+ * r2 adds the six fan reads to KGET; r3 adds 0x68 and 0x69 to KSET); everything else returns 0xFFFFFFFE without
  * touching the firmware (so it cannot be mistaken for the firmware's own Ones). The device exists only under macOS (_STA); Windows starts with F7 and never sees
  * this table. No rename patch is needed: nothing in the firmware is replaced.
  *
  * SSDT-CLVK.aml was compiled from this file with iasl (ACPICA, built from github.com/acpica/acpica
  * on 2026-11-30) and disassembled again to check it.
  */
-DefinitionBlock ("", "SSDT", 2, "HACK", "CLVK", 0x00000002)
+DefinitionBlock ("", "SSDT", 2, "HACK", "CLVK", 0x00000003)
 {
     External (_SB_.WMI_.WMBB, MethodObj)    // 3 Arguments
     External (_SB_.WMI_.CMDG, MethodObj)    // 3 Arguments (SSDT-BATT, macOS copy of GCMD)
@@ -92,10 +104,27 @@ DefinitionBlock ("", "SSDT", 2, "HACK", "CLVK", 0x00000002)
             }
 
             // Set command Arg0 with argument Arg1. Returns the firmware's answer (0x67 for 0x67,
-            // Ones for 0x27), 0xFFFFFFFE if the command is not allowed or WMBB is missing.
+            // Ones for 0x27, 0x68 for 0x68, 0x69 for 0x69), 0xFFFFFFFE if the command is not
+            // allowed or WMBB is missing.
             Method (KSET, 2, Serialized)
             {
+                Local0 = Zero
                 If (((Arg0 == 0x67) || (Arg0 == 0x27)))
+                {
+                    Local0 = One
+                }
+
+                If ((Arg0 == 0x69))
+                {
+                    Local0 = One
+                }
+
+                If (((Arg0 == 0x68) && ((Arg1 & 0xFF) >= 0x40)))
+                {
+                    Local0 = One
+                }
+
+                If (Local0)
                 {
                     If (CondRefOf (\_SB.WMI.WMBB))
                     {
@@ -149,6 +178,8 @@ DefinitionBlock ("", "SSDT", 2, "HACK", "CLVK", 0x00000002)
             {
                 Offset (0x07),
                 M07,    8,      // TMP
+                Offset (0x10),
+                MADP,   1,      // ADP (AC adapter present)
                 Offset (0x92),
                 M92,    8,      // CVRT
                 M93,    8,      // GTVR
@@ -170,6 +201,12 @@ DefinitionBlock ("", "SSDT", 2, "HACK", "CLVK", 0x00000002)
                 Offset (0xE0),
                 ME0,    8,      // RPM3
                 ME1,    8
+            }
+
+            // r3: 1 on AC, 0 on battery (EC ADP bit). Reads memory only.
+            Method (KPWR, 0, NotSerialized)
+            {
+                Return (MADP)
             }
 
             // Fan and temperature bytes, see the header. Reads memory only.

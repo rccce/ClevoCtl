@@ -1,5 +1,5 @@
 /*
- * ClevoCtl.kext r6
+ * ClevoCtl.kext r7
  *
  * Keyboard backlight control for this Clevo laptop (P95x, board family of the P950HR) through the
  * firmware's own WMI methods, the same path Clevo Control Center uses on Windows. Fan readings
@@ -97,6 +97,30 @@
  *    firmware write FDAT and FCMD 0xC0, read the answer and write FCMD 0 (the BIOS's own code,
  *    the same that Control Center runs on Windows). No read while the system goes to sleep.
  *  - ClevoCtl reads nothing about the fans on its own; only reading the sysctl triggers it.
+ * r6 ran on the target on 2026-11-30/12-01: both paths agree on every reading (0x63 bits 0-7 =
+ * DUT1, bits 16-23 = TMP, 0x70 = the RPM1 raw value). With the same 60 s load the EC kept the
+ * CPU fan at its lowest duty (0x47) up to about 69 C on AC, but raised it from 50 C to 0x99 on
+ * battery, where macOS Low Power Mode kept the CPU at 53 C.
+ *
+ * New in r7: quieter CPU fan on battery ("FanQuietOnBattery", default true). Needs SSDT-CLVK r3
+ * (KSET passes 0x68 and 0x69, new method KPWR); with an older table the control stays off.
+ *  - Every FanPollMs (default 2000) the work loop reads KPWR (EC ADP bit) and KFAN (memory only).
+ *    On AC nothing is sent: the EC's own curve runs.
+ *  - On battery the CPU fan duty is set from TMP with a curve no steeper than the EC's AC
+ *    behaviour: QuietMinDuty (default 0x47 = 71, the EC's own lowest) up to QuietStartC (60 C),
+ *    rising linearly to QuietMaxDuty (153, 60 %) at QuietFullC (76 C). Up at once, down by at most
+ *    6 per poll; a write only when the duty changes by 3 or more, or every 30 s.
+ *    A write is KSET 0x68 (fan 1 byte = duty, others 0) followed by KSET 0x69 0x0E (fans 2-4 back
+ *    to automatic), both through the firmware's SCMD.
+ *  - Back to automatic (KSET 0x69 0x0F) at once: on AC; at TMP >= HandBackC (default 80 C, until
+ *    it is 8 C lower again); when a reading is missing or out of 20..105 C; before sleep, power
+ *    off and restart; when the kext stops; on the command "fan auto".
+ *  - Giving up (automatic, control off until "fan quiet"): a 0x68 or 0x69 answer other than the
+ *    firmware's; DUT1 more than 8 away from the set duty 3 polls in a row (the EC does not keep the
+ *    setting); RPM1 raw 0 (fan stopped) 3 polls in a row.
+ *  - Commands: "fan quiet" (turn on, clears a give-up), "fan auto" (turn off until "fan quiet" or a
+ *    restart). The state is in debug.clevoctl ("fans: ...") and at the end of debug.clevoctl_fans.
+ *  r7 has been compiled and linked on another Mac; it has not run on the target.
  */
 
 #include <IOKit/IOService.h>
@@ -120,7 +144,7 @@
 #include <kern/clock.h>
 #include <stdarg.h>
 
-#define CCT_VERSION "r6"
+#define CCT_VERSION "r7"
 #define CCT_LOG(fmt, ...) IOLog("ClevoCtl: " fmt "\n", ##__VA_ARGS__)
 
 namespace {
@@ -163,7 +187,11 @@ enum {
     kFB_DUT1, kFB_DUT2, kFB_D0, kFB_D1, kFB_D2, kFB_D3, kFB_D4, kFB_D5, kFB_E0, kFB_E1,
 };
 constexpr UInt32 kRPMFactor = 2156220;       // ClevoService VEN1..VEN3 (0x0020E6BC)
-constexpr size_t kFanTextSize = 900;
+constexpr size_t kFanTextSize = 1100;
+constexpr UInt32 kCmdFanDuty = 0x68;
+constexpr UInt32 kCmdFanAuto = 0x69;
+constexpr UInt32 kFanAutoAll = 0x0F;
+constexpr UInt32 kFanAutoOthers = 0x0E;      // fans 2-4 (GPU), fan 1 stays manual
 
 UInt32 rpmOf(UInt32 hi, UInt32 lo)
 {
@@ -359,6 +387,28 @@ private:
     char fanLast[kFanTextSize] {};
     void readFans(char *out, size_t size);
 
+    // Fan control on battery (r7), under lock
+    bool fanQuiet {true};                // FanQuietOnBattery, then "fan quiet" / "fan auto"
+    UInt32 fanPollMS {2000};
+    UInt32 quietStartC {60}, quietFullC {76}, quietMinDuty {71}, quietMaxDuty {153}, handBackC {80};
+    IOTimerEventSource *fanTimer {nullptr};
+    bool fanManual {false};              // we hold fan 1 at fanSetDuty
+    bool fanHot {false};
+    bool fanGaveUp {false};
+    UInt32 fanSetDuty {0};
+    UInt64 fanWriteMS {0};
+    unsigned fanMismatch {0}, fanStopped {0};
+    UInt32 fanWrites {0}, fanReleases {0}, fanTicks {0};
+    int fanLastTemp {-1}, fanLastDuty {-1}, fanLastAC {-1};
+    char fanCtlState[96] {"not started"};
+    static void fanTimerFired(OSObject *owner, IOTimerEventSource *sender);
+    void fanTick();
+    bool readFanBytes(UInt32 b[], UInt32 *ecok);
+    bool fanSend(UInt32 cmd, UInt32 arg);
+    void fanRelease(const char *why);
+    void fanGiveUp(const char *why);
+    void fanControlText(char *out, size_t size);
+
     // Found at start
     UInt32 caps {0};
     UInt32 features1 {kAnswerNone};
@@ -412,7 +462,7 @@ static char gCmdAnswer[256] = "no command yet";
 static int statusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
-    char buf[960];
+    char buf[1200];
     ClevoCtl *self = gInstance;
     if (self == nullptr)
         strlcpy(buf, "ClevoCtl stopped", sizeof(buf));
@@ -481,14 +531,16 @@ bool ClevoCtl::start(IOService *provider)
         keyTimer = IOTimerEventSource::timerEventSource(this, &ClevoCtl::keyTimerFired);
         saveTimer = IOTimerEventSource::timerEventSource(this, &ClevoCtl::saveTimerFired);
         bootTimer = IOTimerEventSource::timerEventSource(this, &ClevoCtl::bootTimerFired);
+        fanTimer = IOTimerEventSource::timerEventSource(this, &ClevoCtl::fanTimerFired);
     }
     queueLock = IOSimpleLockAlloc();
     if (lock == nullptr || queueLock == nullptr || wakeTimer == nullptr || keyTimer == nullptr ||
-        saveTimer == nullptr || bootTimer == nullptr ||
+        saveTimer == nullptr || bootTimer == nullptr || fanTimer == nullptr ||
         workLoop->addEventSource(wakeTimer) != kIOReturnSuccess ||
         workLoop->addEventSource(keyTimer) != kIOReturnSuccess ||
         workLoop->addEventSource(saveTimer) != kIOReturnSuccess ||
-        workLoop->addEventSource(bootTimer) != kIOReturnSuccess) {
+        workLoop->addEventSource(bootTimer) != kIOReturnSuccess ||
+        workLoop->addEventSource(fanTimer) != kIOReturnSuccess) {
         CCT_LOG("could not create the lock or the work loop");
         releaseResources();
         IOService::stop(provider);
@@ -512,9 +564,10 @@ bool ClevoCtl::start(IOService *provider)
         bootTimer->setTimeoutMS(1);          // first attempt to load the saved state
     else
         strlcpy(nvStatus, "not read (RestoreOnBoot false)", sizeof(nvStatus));
+    fanTimer->setTimeoutMS(bootDelayMS);     // r7: first fan check, then every fanPollMS
     publishStatus();
     registerService();
-    char buf[960];
+    char buf[1200];
     statusText(buf, sizeof(buf));
     CCT_LOG("%s", buf);
     return true;
@@ -542,6 +595,13 @@ void ClevoCtl::free()
 
 void ClevoCtl::releaseResources()
 {
+    if (fanTimer != nullptr)
+        fanTimer->cancelTimeout();
+    if (lock != nullptr && acpi != nullptr) {
+        IOLockLock(lock);
+        fanRelease("kext stopping");     // r7: never leave the fan on a fixed duty
+        IOLockUnlock(lock);
+    }
     if (sysctlRegistered) {
         sysctl_unregister_oid(&sysctl__debug_clevoctl_fans);
         sysctl_unregister_oid(&sysctl__debug_clevoctl_cmd);
@@ -554,7 +614,7 @@ void ClevoCtl::releaseResources()
         powerNotifier->remove();
         powerNotifier = nullptr;
     }
-    IOTimerEventSource **extra[2] = {&saveTimer, &bootTimer};
+    IOTimerEventSource **extra[3] = {&saveTimer, &bootTimer, &fanTimer};
     for (IOTimerEventSource **t : extra) {
         if (*t != nullptr) {
             (*t)->cancelTimeout();
@@ -605,6 +665,28 @@ void ClevoCtl::readOptions()
     flag = OSDynamicCast(OSBoolean, getProperty("Hotkeys"));
     if (flag != nullptr)
         hotkeys = flag->isTrue();
+    flag = OSDynamicCast(OSBoolean, getProperty("FanQuietOnBattery"));
+    if (flag != nullptr)
+        fanQuiet = flag->isTrue();
+    auto num = [this](const char *key, UInt32 lo, UInt32 hi, UInt32 *out) {
+        OSNumber *n = OSDynamicCast(OSNumber, getProperty(key));
+        if (n != nullptr) {
+            UInt32 v = n->unsigned32BitValue();
+            *out = v < lo ? lo : (v > hi ? hi : v);
+        }
+    };
+    num("FanPollMs", 1000, 10000, &fanPollMS);
+    num("QuietStartC", 40, 85, &quietStartC);
+    num("QuietFullC", 45, 90, &quietFullC);
+    num("QuietMinDuty", 0x40, 0xFF, &quietMinDuty);
+    num("QuietMaxDuty", 0x40, 0xFF, &quietMaxDuty);
+    num("HandBackC", 60, 95, &handBackC);
+    if (quietFullC <= quietStartC)
+        quietFullC = quietStartC + 1;
+    if (quietMaxDuty < quietMinDuty)
+        quietMaxDuty = quietMinDuty;
+    if (handBackC <= quietStartC)
+        handBackC = quietStartC + 1;
     OSNumber *fanInterval = OSDynamicCast(OSNumber, getProperty("FanMinIntervalMs"));
     if (fanInterval != nullptr) {
         UInt32 v = fanInterval->unsigned32BitValue();
@@ -758,7 +840,7 @@ void ClevoCtl::runCommand(const char *text, char *answer, size_t size)
     char *w[5] = {};
     unsigned n = splitWords(buf, w, 5);
     if (n == 0) {
-        snprintf(answer, size, "usage: on | off | level N | color RRGGBB [RRGGBB RRGGBB] | mode NAME | raw 67|27 HEX | refresh | forget");
+        snprintf(answer, size, "usage: on | off | level N | color RRGGBB [RRGGBB RRGGBB] | mode NAME | raw 67|27 HEX | refresh | forget | fan quiet|auto");
         return;
     }
 
@@ -787,6 +869,22 @@ void ClevoCtl::runCommand(const char *text, char *answer, size_t size)
         snprintf(answer, size, removed ? "ok: NVRAM state deleted; the next change is saved again"
                                        : "error: could not delete the NVRAM variable");
         ok = removed;
+    } else if (strcmp(w[0], "fan") == 0 && n == 2 && strcmp(w[1], "auto") == 0) {
+        fanQuiet = false;
+        fanRelease("fan auto");
+        strlcpy(fanCtlState, "off (fan auto)", sizeof(fanCtlState));
+        snprintf(answer, size, "ok: fan control off, the EC's own control until 'fan quiet' or a restart");
+        ok = true;
+    } else if (strcmp(w[0], "fan") == 0 && n == 2 && strcmp(w[1], "quiet") == 0) {
+        fanQuiet = true;
+        fanGaveUp = false;
+        fanMismatch = fanStopped = 0;
+        strlcpy(fanCtlState, "on, waiting for the next check", sizeof(fanCtlState));
+        if (fanTimer != nullptr && !sleeping)
+            fanTimer->setTimeoutMS(1);
+        snprintf(answer, size, "ok: quiet fan on battery on (QuietStartC %u, QuietFullC %u, duty %u..%u, HandBackC %u)",
+                 quietStartC, quietFullC, quietMinDuty, quietMaxDuty, handBackC);
+        ok = true;
     } else if (strcmp(w[0], "refresh") == 0 && n == 1) {
         UInt32 v;
         if (acpiCall("KGET", kGetFeatures1, 0, &v) == kIOReturnSuccess) features1 = v;
@@ -877,7 +975,8 @@ void ClevoCtl::runCommand(const char *text, char *answer, size_t size)
     } else {
         snprintf(answer, size, "error: unknown command '%s'", text);
     }
-    bool changed = ok && strcmp(w[0], "raw") != 0 && strcmp(w[0], "refresh") != 0 && strcmp(w[0], "forget") != 0;
+    bool changed = ok && strcmp(w[0], "raw") != 0 && strcmp(w[0], "refresh") != 0 && strcmp(w[0], "forget") != 0 &&
+                   strcmp(w[0], "fan") != 0;
     if (changed) {
         haveState = true;
         scheduleSave();
@@ -897,6 +996,8 @@ void ClevoCtl::statusText(char *out, size_t size)
     else
         strlcpy(q50, "SSDT-CLVQ not loaded", sizeof(q50));
     IOLockLock(lock);
+    char fanCtl[200];
+    fanControlText(fanCtl, sizeof(fanCtl));
     char state[200];
     if (!haveState) {
         snprintf(state, sizeof(state), "untouched since boot");
@@ -919,14 +1020,14 @@ void ClevoCtl::statusText(char *out, size_t size)
              "keyboard %s (%s) | state: %s | calls %u, failures %u, wake restores %u (RestoreOnWake %s) | "
              "keys %s: Fn/ %u, Fn- %u, Fn+ %u, Fn* %u, other %u, dropped %u; %s | "
              "boot: RestoreOnBoot %s, NVRAM %s, writes %u, boot restores %u | "
-             "fans: reads %u (sysctl debug.clevoctl_fans) | "
+             "fans: reads %u (sysctl debug.clevoctl_fans), %s | "
              "last: %s -> %s",
              CCT_VERSION, (caps & 1) ? "yes" : "no", (caps & 2) ? "yes" : "no", (caps & 4) ? "yes" : "no",
              features1, features2, typeName(type), typeFromConfig ? "from Info.plist" : "from 0x52",
              state, calls, failures, wakeRestores, restoreOnWake ? "yes" : "no",
              hotkeys ? "on" : "off (Hotkeys false)", keyCount[0], keyCount[1], keyCount[2], keyCount[3],
              keyOther, queueDropped, q50,
-             restoreOnBoot ? "yes" : "no", nvStatus, nvWrites, bootRestores, fanReads,
+             restoreOnBoot ? "yes" : "no", nvStatus, nvWrites, bootRestores, fanReads, fanCtl,
              lastCommand[0] ? lastCommand : "-", lastAnswer[0] ? lastAnswer : "-");
     IOLockUnlock(lock);
 }
@@ -948,7 +1049,9 @@ void ClevoCtl::fanText(char *out, size_t size)
         readFans(fanLast, sizeof(fanLast));
         fanLastMS = now;
         fanReads++;
-        strlcpy(out, fanLast, size);
+        char ctl[200];
+        fanControlText(ctl, sizeof(ctl));
+        snprintf(out, size, "%s | %s", fanLast, ctl);
     }
     IOLockUnlock(lock);
 }
@@ -1029,9 +1132,195 @@ void ClevoCtl::readFans(char *out, size_t size)
         strlcpy(out + size - 4, "...", 4);
 }
 
+// ---- quiet CPU fan on battery (r7) ----
+
+// Under lock. KFAN into b[kFanBytes]; false if missing or not layout 2.
+bool ClevoCtl::readFanBytes(UInt32 b[], UInt32 *ecok)
+{
+    OSObject *obj = nullptr;
+    bool good = acpi->evaluateObject("KFAN", &obj) == kIOReturnSuccess;
+    OSArray *pkg = OSDynamicCast(OSArray, obj);
+    good = good && pkg != nullptr && pkg->getCount() == kFanPackage;
+    UInt32 v[kFanPackage] = {};
+    for (unsigned i = 0; good && i < kFanPackage; i++) {
+        OSNumber *n = OSDynamicCast(OSNumber, pkg->getObject(i));
+        if (n == nullptr)
+            good = false;
+        else
+            v[i] = n->unsigned32BitValue();
+    }
+    good = good && v[kFanPackage - 1] == kFanLayout;
+    if (good) {
+        *ecok = v[0];
+        for (unsigned i = 0; i < kFanBytes; i++)
+            b[i] = v[i + 1] & 0xFF;
+    }
+    if (obj != nullptr)
+        obj->release();
+    return good;
+}
+
+// Under lock. One KSET; true when the firmware gave its normal answer (0x68 / 0x69).
+bool ClevoCtl::fanSend(UInt32 cmd, UInt32 arg)
+{
+    UInt32 value = kAnswerNone;
+    IOReturn ret = acpiCall("KSET", cmd, arg, &value);
+    calls++;
+    if (ret != kIOReturnSuccess || value != cmd) {
+        failures++;
+        CCT_LOG("fan: 0x%02x 0x%08x failed: ACPI 0x%08x, answer 0x%08x%s", cmd, arg, static_cast<UInt32>(ret),
+                value, value == kAnswerBlocked ? " (blocked by SSDT-CLVK)" : "");
+        return false;
+    }
+    return true;
+}
+
+// Under lock. Hands all fans back to the EC if we hold fan 1.
+void ClevoCtl::fanRelease(const char *why)
+{
+    if (!fanManual)
+        return;
+    bool ok = fanSend(kCmdFanAuto, kFanAutoAll);
+    fanManual = false;
+    fanReleases++;
+    snprintf(fanCtlState, sizeof(fanCtlState), "automatic (%s)%s", why, ok ? "" : ", 0x69 failed");
+    CCT_LOG("fan: back to automatic (%s)%s", why, ok ? "" : ", 0x69 failed");
+}
+
+// Under lock. Automatic, and no more control until "fan quiet".
+void ClevoCtl::fanGiveUp(const char *why)
+{
+    fanSend(kCmdFanAuto, kFanAutoAll);   // always, even if 0x68 itself failed half way
+    if (fanManual)
+        fanReleases++;
+    fanManual = false;
+    fanGaveUp = true;
+    snprintf(fanCtlState, sizeof(fanCtlState), "gave up: %s (automatic; 'fan quiet' to retry)", why);
+    CCT_LOG("fan: gave up: %s", why);
+}
+
+void ClevoCtl::fanControlText(char *out, size_t size)
+{
+    char last[64] = "";
+    if (fanLastTemp >= 0)
+        snprintf(last, sizeof(last), ", last %s %d C duty %d", fanLastAC == 1 ? "AC" : (fanLastAC == 0 ? "battery" : "?"),
+                 fanLastTemp, fanLastDuty);
+    snprintf(out, size, "control %s: %s%s, set %u, writes %u, releases %u",
+             fanQuiet ? "quiet-on-battery" : "off", fanCtlState, last, fanManual ? fanSetDuty : 0,
+             fanWrites, fanReleases);
+}
+
+void ClevoCtl::fanTimerFired(OSObject *owner, IOTimerEventSource *sender)
+{
+    ClevoCtl *self = OSDynamicCast(ClevoCtl, owner);
+    if (self == nullptr || self->sleeping)
+        return;                          // the wake starts the checks again
+    IOLockLock(self->lock);
+    self->fanTick();
+    IOLockUnlock(self->lock);
+    if (!self->sleeping)
+        sender->setTimeoutMS(self->fanPollMS);
+}
+
+// Work loop, under lock.
+void ClevoCtl::fanTick()
+{
+    fanTicks++;
+    if (!fanQuiet || fanGaveUp) {
+        fanRelease("control off");
+        return;
+    }
+    UInt32 ac = 2;
+    if (acpi->evaluateInteger("KPWR", &ac) != kIOReturnSuccess) {
+        strlcpy(fanCtlState, "needs SSDT-CLVK r3 (no KPWR); nothing sent", sizeof(fanCtlState));
+        return;
+    }
+    if (!(caps & 0x1)) {
+        strlcpy(fanCtlState, "no WMBB; nothing sent", sizeof(fanCtlState));
+        return;
+    }
+    UInt32 b[kFanBytes] = {}, ecok = 0;
+    bool good = readFanBytes(b, &ecok);
+    fanLastAC = ac == 1 ? 1 : (ac == 0 ? 0 : -1);
+    if (good) {
+        fanLastTemp = static_cast<int>(b[kFB_TMP]);
+        fanLastDuty = static_cast<int>(b[kFB_DUT1]);
+    }
+    if (!good || ecok != 1 || b[kFB_TMP] < 20 || b[kFB_TMP] > 105) {
+        fanRelease("reading missing or out of range");
+        strlcpy(fanCtlState, "automatic (reading missing or out of range)", sizeof(fanCtlState));
+        return;
+    }
+    if (ac != 0) {
+        fanRelease("on AC");
+        if (!fanManual)
+            strlcpy(fanCtlState, "automatic (on AC)", sizeof(fanCtlState));
+        return;
+    }
+    UInt32 t = b[kFB_TMP];
+    if (t >= handBackC)
+        fanHot = true;
+    else if (fanHot && t + 8 <= handBackC)
+        fanHot = false;
+    if (fanHot) {
+        fanRelease("hot");
+        snprintf(fanCtlState, sizeof(fanCtlState), "automatic (TMP %u C, HandBackC %u)", t, handBackC);
+        return;
+    }
+
+    // Checks of what we set before.
+    UInt64 now = uptimeMS();
+    if (fanManual && now - fanWriteMS >= 4000) {
+        UInt32 d = b[kFB_DUT1];
+        UInt32 diff = d > fanSetDuty ? d - fanSetDuty : fanSetDuty - d;
+        fanMismatch = diff > 8 ? fanMismatch + 1 : 0;
+        UInt32 raw = (b[kFB_D0] << 8) | b[kFB_D1];
+        fanStopped = raw == 0 ? fanStopped + 1 : 0;
+        if (fanMismatch >= 3) {
+            fanGiveUp("the EC does not keep the set duty");
+            return;
+        }
+        if (fanStopped >= 3) {
+            fanGiveUp("CPU fan reads 0 rpm");
+            return;
+        }
+    }
+
+    UInt32 target = quietMinDuty;
+    if (t >= quietFullC)
+        target = quietMaxDuty;
+    else if (t > quietStartC)
+        target = quietMinDuty + (t - quietStartC) * (quietMaxDuty - quietMinDuty) / (quietFullC - quietStartC);
+    if (fanManual && target + 6 < fanSetDuty)
+        target = fanSetDuty - 6;         // down slowly
+    UInt32 diff = target > fanSetDuty ? target - fanSetDuty : fanSetDuty - target;
+    if (fanManual && diff < 3 && now - fanWriteMS < 30000) {
+        snprintf(fanCtlState, sizeof(fanCtlState), "holding %u (TMP %u C, on battery)", fanSetDuty, t);
+        return;
+    }
+    bool first = !fanManual;
+    if (!fanSend(kCmdFanDuty, target)) {   // fan 1 = target, fans 2-4 = 0 ...
+        fanGiveUp("0x68 failed");
+        return;
+    }
+    fanManual = true;
+    if (!fanSend(kCmdFanAuto, kFanAutoOthers)) {   // ... and fans 2-4 back to automatic at once
+        fanGiveUp("0x69 for the GPU fans failed");
+        return;
+    }
+    fanSetDuty = target;
+    fanWriteMS = now;
+    fanWrites++;
+    if (first) {
+        fanMismatch = fanStopped = 0;
+        CCT_LOG("fan: on battery, CPU fan duty %u at %u C (EC had %u)", target, t, b[kFB_DUT1]);
+    }
+    snprintf(fanCtlState, sizeof(fanCtlState), "holding %u (TMP %u C, on battery)", target, t);
+}
+
 void ClevoCtl::publishStatus()
 {
-    char buf[960];
+    char buf[1200];
     statusText(buf, sizeof(buf));
     setProperty("Status", buf);
     setProperty("Keyboard", typeName(type));
@@ -1044,11 +1333,22 @@ IOReturn ClevoCtl::powerMessage(void *target, void *refCon, UInt32 messageType,
 {
     (void)refCon; (void)provider; (void)messageArgument; (void)argSize;
     ClevoCtl *self = static_cast<ClevoCtl *>(target);
-    if (self != nullptr && messageType == kIOMessageSystemWillSleep)
+    if (self != nullptr && (messageType == kIOMessageSystemWillSleep ||
+                            messageType == kIOMessageSystemWillPowerOff ||
+                            messageType == kIOMessageSystemWillRestart)) {
         self->sleeping = true;               // r6: no fan reads until the wake
+        if (self->fanTimer != nullptr)
+            self->fanTimer->cancelTimeout();
+        IOLockLock(self->lock);              // r7: the EC's own control while asleep or off
+        self->fanRelease(messageType == kIOMessageSystemWillSleep ? "sleep" : "power off or restart");
+        IOLockUnlock(self->lock);
+    }
     if (self != nullptr && (messageType == kIOMessageSystemHasPoweredOn ||
-                            messageType == kIOMessageSystemWillNotSleep))
+                            messageType == kIOMessageSystemWillNotSleep)) {
         self->sleeping = false;
+        if (self->fanTimer != nullptr)
+            self->fanTimer->setTimeoutMS(self->wakeDelayMS);   // r7: resume the fan checks
+    }
     if (self != nullptr && messageType == kIOMessageSystemHasPoweredOn && self->restoreOnWake &&
         self->wakeTimer != nullptr)
         self->wakeTimer->setTimeoutMS(self->wakeDelayMS);

@@ -47,6 +47,12 @@
 			</array>
 			<key>FanMinIntervalMs</key>
 			<integer>1000</integer>
+			<key>FanPollMs</key>
+			<integer>2000</integer>
+			<key>FanQuietOnBattery</key>
+			<true/>
+			<key>HandBackC</key>
+			<integer>80</integer>
 			<key>Hotkeys</key>
 			<true/>
 			<key>IOClass</key>
@@ -65,6 +71,14 @@
 			</array>
 			<key>KeyboardType</key>
 			<string>auto</string>
+			<key>QuietFullC</key>
+			<integer>76</integer>
+			<key>QuietMaxDuty</key>
+			<integer>153</integer>
+			<key>QuietMinDuty</key>
+			<integer>71</integer>
+			<key>QuietStartC</key>
+			<integer>60</integer>
 			<key>RestoreOnBoot</key>
 			<true/>
 			<key>RestoreOnWake</key>
@@ -74,7 +88,7 @@
 		</dict>
 	</dict>
 	<key>NSHumanReadableCopyright</key>
-	<string>Clevo keyboard backlight control through the firmware WMI methods (SSDT-CLVK)</string>
+	<string>Clevo keyboard backlight, fan readings and quiet CPU fan on battery through the firmware WMI methods (SSDT-CLVK)</string>
 	<key>OSBundleLibraries</key>
 	<dict>
 		<key>com.apple.iokit.IOACPIFamily</key>
